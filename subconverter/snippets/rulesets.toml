@@ -26,7 +26,7 @@ group = "冷钱包"
 ruleset = "rules/custom/ColdWallet.list"
 
 [[rulesets]]
-group = "数字资产"
+group = "交易所"
 ruleset = "rules/custom/CryptoExchanges.list"
 
 [[rulesets]]

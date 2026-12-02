@@ -36,7 +36,7 @@ class PolicyLayoutTests(unittest.TestCase):
             "漏网之鱼": ["节点选择", "国内直连"],
             "微软服务": ["美国节点", *[x for x in normal if x != "美国节点"]],
             "谷歌服务": ["日本节点", *[x for x in normal if x != "日本节点"]],
-            "数字资产": ["台湾节点", *[x for x in normal if x != "台湾节点"]],
+            "交易所": ["台湾节点", *[x for x in normal if x != "台湾节点"]],
         }
         fallback = groups["故障转移"]
         self.assertEqual(fallback["type"], "fallback")
@@ -101,7 +101,7 @@ class PolicyLayoutTests(unittest.TestCase):
         self.assertIn("狮城节点 = smart, include-all-proxies=true, policy-regex-filter=^🇸🇬 新加坡", result)
         self.assertIn("国内直连 = direct", result)
         self.assertNotIn("国内直连 = select", result)
-        for name, default in {"数字资产": "台湾节点", "谷歌服务": "日本节点",
+        for name, default in {"交易所": "台湾节点", "谷歌服务": "日本节点",
                               "微软服务": "美国节点"}.items():
             self.assertIn(f"{name} = select, {default}, 故障转移,", result)
         for name in ("GitHub", "国际媒体"):
@@ -153,7 +153,7 @@ class PolicyLayoutTests(unittest.TestCase):
         self.assertNotIn("特殊节点", groups)
         self.assertNotIn("特殊自动", groups)
         self.assertEqual(groups["国际媒体"]["proxies"][0], "故障转移")
-        self.assertEqual(groups["数字资产"]["proxies"][0], "故障转移")
+        self.assertEqual(groups["交易所"]["proxies"][0], "故障转移")
         self.assertEqual(groups["漏网之鱼"]["proxies"], ["节点选择", "国内直连"])
         self.assertEqual(groups["苹果推送"]["proxies"], ["故障转移", "日本节点", "国内直连"])
         self.assertEqual(result["proxies"][-1], {"name": "国内直连", "type": "direct"})

@@ -25,7 +25,7 @@ ICONS = {
     "人工智能": "ChatGPT.png",
     "TikTok": "TikTok.png",
     "电报代理": "Telegram.png",
-    "数字资产": LOCAL_ICON_BASE + "Binance.png",
+    "交易所": LOCAL_ICON_BASE + "Binance.png",
     "冷钱包": LOCAL_ICON_BASE + "ColdWallet.png",
     "漏网之鱼": "Final.png",
     "香港节点": "Hong_Kong.png",
@@ -45,7 +45,7 @@ def icon_url(name: str) -> str:
 SERVICES = (
     "人工智能", "苹果推送", "苹果服务", "微软服务", "谷歌服务",
     "GitHub", "TikTok", "国际媒体", "港台番剧",
-    "电报代理", "数字资产", "冷钱包", "漏网之鱼",
+    "电报代理", "交易所", "冷钱包", "漏网之鱼",
 )
 REGIONS = (
     ("香港节点", "🇭🇰 香港 "),
@@ -93,7 +93,7 @@ def service_choices(name: str, enabled: list[str], direct: str, *, with_fallback
                 "人工智能": "日本节点", "TikTok": "日本节点",
                 "GitHub": "香港节点", "微软服务": "美国节点"}
     if with_fallback:
-        defaults.update({"数字资产": "台湾节点", "谷歌服务": "日本节点",
+        defaults.update({"交易所": "台湾节点", "谷歌服务": "日本节点",
                          "GitHub": FALLBACK, "国际媒体": FALLBACK})
     first = defaults.get(name, FALLBACK if with_fallback else None)
     if first in choices:

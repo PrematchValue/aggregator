@@ -80,11 +80,11 @@ class TargetedRoutingTests(unittest.TestCase):
             "api.backpack.exchange", "exchange.hashkey.com", "api.bitso.com",
         ):
             with self.subTest(domain=domain):
-                self.assertEqual(route_domain(domain), "数字资产")
+                self.assertEqual(route_domain(domain), "交易所")
         for domain in ("solana.com", "example.org", "amazonaws.com", "cloudflare.com",
                        "aave.com.example.org", "notbybit.com"):
             with self.subTest(domain=domain):
-                self.assertNotIn(route_domain(domain), ("冷钱包", "数字资产"))
+                self.assertNotIn(route_domain(domain), ("冷钱包", "交易所"))
 
     def test_web3_rule_files_have_no_duplicate_or_cross_category_suffix(self):
         def domains(file):

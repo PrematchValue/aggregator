@@ -373,7 +373,7 @@ class SourceDNSWiringAndIconTests(unittest.TestCase):
     def test_five_icon_urls_and_preserved_group_behavior(self):
         from profile_layout import groups_for_clash, icon_url, apply_profile_layout
         from struct import unpack
-        expected={'人工智能':'ChatGPT.png','苹果推送':'ApplePush.png','数字资产':'Binance.png','冷钱包':'ColdWallet.png','特殊节点':'Rocket.png','国际媒体':'Netflix.png'}
+        expected={'人工智能':'ChatGPT.png','苹果推送':'ApplePush.png','交易所':'Binance.png','冷钱包':'ColdWallet.png','特殊节点':'Rocket.png','国际媒体':'Netflix.png'}
         names=['🇭🇰 香港 001','🇹🇼 台湾 001','🇯🇵 日本 001','🇰🇷 韩国 001']
         groups={g['name']:g for g in groups_for_clash(names)}
         for name,file in expected.items():
