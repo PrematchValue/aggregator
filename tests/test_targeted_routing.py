@@ -61,14 +61,42 @@ class TargetedRoutingTests(unittest.TestCase):
         self.assertNotIn("DOMAIN-SUFFIX,bilivideo.com", regional)
         self.assertNotIn("DOMAIN-SUFFIX,hdslb.com", regional)
 
-    def test_cold_wallet_matches_wallet_and_rpc_not_dex_or_explorers(self):
-        for domain in ("api.ledger.com", "connect.trezor.io",
-                       "metamask.io", "rpc.ankr.com", "ethereum.publicnode.com"):
+    def test_web3_and_exchange_routing(self):
+        for domain in (
+            "api.ledger.com", "connect.trezor.io", "metamask.io", "rpc.ankr.com",
+            "ethereum.publicnode.com", "app.aave.com", "app.uniswap.org",
+            "app.morpho.org", "app.compound.xyz", "pancakeswap.finance",
+            "swap.cow.fi", "api.jup.ag", "app.hyperliquid.xyz", "app.pendle.finance",
+            "stake.lido.fi", "app.debridge.com", "app.safe.global", "etherscan.io",
+            "api.basescan.org", "solscan.io", "blockchair.com", "opensea.io",
+        ):
             with self.subTest(domain=domain):
                 self.assertEqual(route_domain(domain), "冷钱包")
-        for domain in ("app.uniswap.org", "etherscan.io", "solana.com", "blockchair.com"):
+        for domain in (
+            "api.binance.com", "data-api.binance.vision", "api.bytick.com",
+            "stream.bybit.kz", "api.bybit.nl", "api.gateio.ws", "api.gate.com",
+            "api.okx.com", "api.mexc.com", "api.bingx.com", "api.phemex.com",
+            "api.bitmart.com", "www.deribit.com", "api.upbit.com", "api.bithumb.com",
+            "api.backpack.exchange", "exchange.hashkey.com", "api.bitso.com",
+        ):
             with self.subTest(domain=domain):
-                self.assertNotEqual(route_domain(domain), "冷钱包")
+                self.assertEqual(route_domain(domain), "数字资产")
+        for domain in ("solana.com", "example.org", "amazonaws.com", "cloudflare.com",
+                       "aave.com.example.org", "notbybit.com"):
+            with self.subTest(domain=domain):
+                self.assertNotIn(route_domain(domain), ("冷钱包", "数字资产"))
+
+    def test_web3_rule_files_have_no_duplicate_or_cross_category_suffix(self):
+        def domains(file):
+            lines = (ROOT / "subconverter/rules/custom" / file).read_text("utf-8").splitlines()
+            values = [line.split(",", 1)[1] for line in lines if line.startswith("DOMAIN-SUFFIX,")]
+            self.assertEqual(len(values), len(set(values)))
+            return values
+        wallet = domains("ColdWallet.list")
+        exchange = domains("CryptoExchanges.list")
+        for a in wallet:
+            for b in exchange:
+                self.assertFalse(a == b or a.endswith("." + b) or b.endswith("." + a), (a, b))
 
     def test_singbox_dns_detour_and_service_groups_resolve(self):
         source = {

@@ -1,4 +1,7 @@
-# Centralized exchange endpoints; do not mix with wallet/RPC paths
+# Centralized exchange websites, dedicated APIs and regional endpoints.
+# Wallets, DApps and shared blockchain RPCs belong in ColdWallet.list.
+
+# Original domains (preserved)
 DOMAIN-SUFFIX,binance.com
 DOMAIN-SUFFIX,binance.us
 DOMAIN-SUFFIX,binance.org
@@ -19,3 +22,48 @@ DOMAIN-SUFFIX,crypto.com
 DOMAIN-SUFFIX,coinex.com
 DOMAIN-SUFFIX,bitstamp.net
 DOMAIN-SUFFIX,gemini.com
+
+# Binance, Bybit, Gate and regional/API endpoints
+DOMAIN-SUFFIX,binance.vision
+DOMAIN-SUFFIX,binance.me
+DOMAIN-SUFFIX,bnbstatic.com
+DOMAIN-SUFFIX,bytick.com
+DOMAIN-SUFFIX,bybit.nl
+DOMAIN-SUFFIX,bybit.tr
+DOMAIN-SUFFIX,bybit.kz
+DOMAIN-SUFFIX,bybit.eu
+DOMAIN-SUFFIX,gateio.ws
+DOMAIN-SUFFIX,gate.us
+DOMAIN-SUFFIX,kucoin.eu
+
+# Additional international exchanges
+DOMAIN-SUFFIX,mexc.com
+DOMAIN-SUFFIX,bingx.com
+DOMAIN-SUFFIX,phemex.com
+DOMAIN-SUFFIX,bitmart.com
+DOMAIN-SUFFIX,deribit.com
+DOMAIN-SUFFIX,bitrue.com
+DOMAIN-SUFFIX,whitebit.com
+DOMAIN-SUFFIX,backpack.exchange
+DOMAIN-SUFFIX,bitmex.com
+DOMAIN-SUFFIX,ascendex.com
+DOMAIN-SUFFIX,lbank.com
+DOMAIN-SUFFIX,xt.com
+DOMAIN-SUFFIX,poloniex.com
+DOMAIN-SUFFIX,bitkub.com
+DOMAIN-SUFFIX,bigone.com
+
+# Regional exchanges
+DOMAIN-SUFFIX,upbit.com
+DOMAIN-SUFFIX,upbit.international
+DOMAIN-SUFFIX,bithumb.com
+DOMAIN-SUFFIX,bitvavo.com
+DOMAIN-SUFFIX,bitflyer.com
+DOMAIN-SUFFIX,hashkey.com
+DOMAIN-SUFFIX,coincheck.com
+DOMAIN-SUFFIX,bitbank.cc
+DOMAIN-SUFFIX,independentreserve.com
+DOMAIN-SUFFIX,coinjar.com
+DOMAIN-SUFFIX,bitso.com
+DOMAIN-SUFFIX,ndax.io
+DOMAIN-SUFFIX,luno.com

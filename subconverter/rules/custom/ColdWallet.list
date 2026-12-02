@@ -1,7 +1,9 @@
-# Wallet software and shared wallet RPC infrastructure.
-# No DEX platforms, general-purpose chain websites or block explorers.
-# This is a domain list, NOT a guarantee that all wallet RPCs are covered.
+# Wallet software, DApps, DeFi, explorers and dedicated Web3 infrastructure.
+# No broad shared CDN, hosting or general IPFS gateways.
+# Domain routing does not verify website safety or cover every RPC endpoint.
 # Never use HTTPS interception for wallet traffic.
+
+# Original domains (preserved)
 DOMAIN-SUFFIX,ledger.com
 DOMAIN-SUFFIX,ledgerwallet.com
 DOMAIN-SUFFIX,ledgerlive.com
@@ -35,3 +37,114 @@ DOMAIN-SUFFIX,drpc.org
 DOMAIN-SUFFIX,llamarpc.com
 DOMAIN-SUFFIX,1rpc.io
 DOMAIN-SUFFIX,publicnode.com
+
+# Lending and credit
+DOMAIN-SUFFIX,aave.com
+DOMAIN-SUFFIX,compound.xyz
+DOMAIN-SUFFIX,morpho.org
+DOMAIN-SUFFIX,spark.fi
+DOMAIN-SUFFIX,spark.finance
+DOMAIN-SUFFIX,venus.io
+DOMAIN-SUFFIX,kamino.com
+DOMAIN-SUFFIX,euler.finance
+DOMAIN-SUFFIX,maple.finance
+DOMAIN-SUFFIX,benqi.fi
+DOMAIN-SUFFIX,moonwell.fi
+DOMAIN-SUFFIX,liquity.org
+DOMAIN-SUFFIX,justlend.org
+
+# DEX and liquidity
+DOMAIN-SUFFIX,uniswap.org
+DOMAIN-SUFFIX,pancakeswap.finance
+DOMAIN-SUFFIX,curve.fi
+DOMAIN-SUFFIX,balancer.fi
+DOMAIN-SUFFIX,sushi.com
+DOMAIN-SUFFIX,raydium.io
+DOMAIN-SUFFIX,orca.so
+DOMAIN-SUFFIX,aerodrome.finance
+DOMAIN-SUFFIX,velodrome.finance
+DOMAIN-SUFFIX,traderjoexyz.com
+DOMAIN-SUFFIX,lfj.gg
+
+# Swap aggregators
+DOMAIN-SUFFIX,1inch.io
+DOMAIN-SUFFIX,1inch.com
+DOMAIN-SUFFIX,jup.ag
+DOMAIN-SUFFIX,cow.fi
+DOMAIN-SUFFIX,kyberswap.com
+DOMAIN-SUFFIX,velora.xyz
+DOMAIN-SUFFIX,paraswap.io
+DOMAIN-SUFFIX,matcha.xyz
+DOMAIN-SUFFIX,bebop.xyz
+
+# On-chain derivatives
+DOMAIN-SUFFIX,hyperliquid.xyz
+DOMAIN-SUFFIX,dydx.trade
+DOMAIN-SUFFIX,dydx.exchange
+DOMAIN-SUFFIX,gmx.io
+DOMAIN-SUFFIX,drift.trade
+
+# Staking and restaking
+DOMAIN-SUFFIX,lido.fi
+DOMAIN-SUFFIX,rocketpool.net
+DOMAIN-SUFFIX,eigenlayer.xyz
+DOMAIN-SUFFIX,ether.fi
+DOMAIN-SUFFIX,renzoprotocol.com
+DOMAIN-SUFFIX,jito.network
+DOMAIN-SUFFIX,marinade.finance
+DOMAIN-SUFFIX,sanctum.so
+DOMAIN-SUFFIX,stakewise.io
+
+# Yield and stablecoin protocols
+DOMAIN-SUFFIX,pendle.finance
+DOMAIN-SUFFIX,ethena.fi
+DOMAIN-SUFFIX,sky.money
+DOMAIN-SUFFIX,makerdao.com
+DOMAIN-SUFFIX,yearn.fi
+DOMAIN-SUFFIX,convexfinance.com
+DOMAIN-SUFFIX,frax.finance
+DOMAIN-SUFFIX,ondo.finance
+
+# Cross-chain and bridges
+DOMAIN-SUFFIX,across.to
+DOMAIN-SUFFIX,stargate.finance
+DOMAIN-SUFFIX,wormhole.com
+DOMAIN-SUFFIX,portalbridge.com
+DOMAIN-SUFFIX,layerzero.network
+DOMAIN-SUFFIX,debridge.com
+DOMAIN-SUFFIX,synapseprotocol.com
+DOMAIN-SUFFIX,orbiter.finance
+DOMAIN-SUFFIX,bungee.exchange
+
+# Wallets and portfolio tools
+DOMAIN-SUFFIX,safe.global
+DOMAIN-SUFFIX,debank.com
+DOMAIN-SUFFIX,zerion.io
+DOMAIN-SUFFIX,zapper.xyz
+DOMAIN-SUFFIX,revoke.cash
+DOMAIN-SUFFIX,rainbow.me
+DOMAIN-SUFFIX,exodus.com
+DOMAIN-SUFFIX,backpack.app
+
+# Explorers
+DOMAIN-SUFFIX,etherscan.io
+DOMAIN-SUFFIX,bscscan.com
+DOMAIN-SUFFIX,arbiscan.io
+DOMAIN-SUFFIX,basescan.org
+DOMAIN-SUFFIX,polygonscan.com
+DOMAIN-SUFFIX,snowtrace.io
+DOMAIN-SUFFIX,solscan.io
+DOMAIN-SUFFIX,tronscan.org
+DOMAIN-SUFFIX,blockchair.com
+
+# NFT marketplaces
+DOMAIN-SUFFIX,opensea.io
+DOMAIN-SUFFIX,magiceden.io
+DOMAIN-SUFFIX,blur.io
+
+# Dedicated RPC and indexing
+DOMAIN-SUFFIX,helius.dev
+DOMAIN-SUFFIX,getblock.io
+DOMAIN-SUFFIX,blastapi.io
+DOMAIN-SUFFIX,tenderly.co
+DOMAIN-SUFFIX,thegraph.com
