@@ -17,4 +17,9 @@ def publication_groups(targets: list[tuple], records: dict[str, str]) -> list[tu
             if "surge-node-dns.sgmodule" in records:
                 filenames.append("surge-node-dns.sgmodule")
         groups.append((target_name, filenames))
+        if target_name == "clash" and filename == "clash.yaml":
+            from .smart_profiles import SMART_OUTPUTS
+            for smart_target, smart_filename in SMART_OUTPUTS:
+                if smart_filename in records:
+                    groups.append((smart_target, [smart_filename]))
     return groups

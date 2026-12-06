@@ -437,6 +437,25 @@ def aggregate(args: argparse.Namespace) -> None:
             logger.error(f"{target_name} 处理失败，保留该平台旧订阅：{failed_targets[target_name]}")
             continue
 
+    # Output-only Smart derivatives: reuse the fully rendered standard Clash.
+    # Each derivative has its own failure boundary and Gist publication group.
+    if "clash.yaml" in records:
+        from extensions.smart_profiles import SMART_OUTPUTS, derive_smart_profile
+        for smart_target, smart_filename in SMART_OUTPUTS:
+            try:
+                with open(records["clash.yaml"], encoding="utf-8") as handle:
+                    standard_clash = handle.read()
+                smart_profile = derive_smart_profile(standard_clash, smart_target)
+                smart_path = os.path.join(DATA_BASE, smart_filename)
+                with open(smart_path, "w", encoding="utf-8") as handle:
+                    handle.write(smart_profile)
+                records[smart_filename] = smart_path
+                logger.info(f"{smart_target} 派生与校验成功")
+            except Exception as exc:
+                records.pop(smart_filename, None)
+                failed_targets[smart_target] = f"{type(exc).__name__}: {exc}"
+                logger.error(f"{smart_target} 生成失败，保留旧订阅：{failed_targets[smart_target]}")
+
     # Minimal output extension: preserve a pure proxy policy-path alongside
     # upstream's normal Surge profile. No independent conversion engine.
     if 'surge.conf' in records:
