@@ -5,7 +5,6 @@
       "domain_suffix": [
         "binance.com",
         "binance.us",
-        "binance.org",
         "okx.com",
         "okex.com",
         "bybit.com",
@@ -61,7 +60,39 @@
         "coinjar.com",
         "bitso.com",
         "ndax.io",
-        "luno.com"
+        "luno.com",
+        "bitstamp.com",
+        "bitpanda.com",
+        "cex.io",
+        "bit2me.com",
+        "coinmetro.com",
+        "coins.ph",
+        "bitazza.com",
+        "bitopro.com",
+        "maicoin.com",
+        "korbit.co.kr",
+        "coinone.co.kr",
+        "gopax.co.kr",
+        "zaif.jp",
+        "coinlist.co",
+        "coinw.com",
+        "toobit.com",
+        "deepcoin.com",
+        "pionex.com",
+        "zoomex.com",
+        "btse.com",
+        "blofin.com",
+        "blockchain.com"
+      ]
+    },
+    {
+      "domain": [
+        "app.bxjddjt.com",
+        "snssdk.zudanje.com",
+        "social-normal-v3.panpno.com",
+        "apipro.ldd678.com",
+        "app.smartappnet.net",
+        "app-fx-ws-g2.studiotv.net"
       ]
     }
   ]

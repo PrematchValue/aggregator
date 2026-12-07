@@ -81,22 +81,64 @@ class TargetedRoutingTests(unittest.TestCase):
         ):
             with self.subTest(domain=domain):
                 self.assertEqual(route_domain(domain), "交易所")
-        for domain in ("solana.com", "example.org", "amazonaws.com", "cloudflare.com",
+        for domain in ("example.org", "amazonaws.com", "cloudflare.com",
                        "aave.com.example.org", "notbybit.com"):
             with self.subTest(domain=domain):
                 self.assertNotIn(route_domain(domain), ("冷钱包", "交易所"))
 
+    # crypto-routing-v3: explicit Web3 exceptions and scope regression
     def test_web3_rule_files_have_no_duplicate_or_cross_category_suffix(self):
-        def domains(file):
+        def rules(file):
             lines = (ROOT / "subconverter/rules/custom" / file).read_text("utf-8").splitlines()
-            values = [line.split(",", 1)[1] for line in lines if line.startswith("DOMAIN-SUFFIX,")]
+            values = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
             self.assertEqual(len(values), len(set(values)))
+            for line in values:
+                self.assertIn(line.split(",")[0], ("DOMAIN", "DOMAIN-SUFFIX"))
             return values
-        wallet = domains("ColdWallet.list")
-        exchange = domains("CryptoExchanges.list")
-        for a in wallet:
-            for b in exchange:
-                self.assertFalse(a == b or a.endswith("." + b) or b.endswith("." + a), (a, b))
+        wallet = rules("ColdWallet.list")
+        exchange = rules("CryptoExchanges.list")
+        exceptions = {
+            ("wallet.gate.com", "gate.com"), ("web3.gate.com", "gate.com"),
+            ("web3.okx.com", "okx.com"), ("wallet.coinbase.com", "coinbase.com"),
+            ("web3.bitget.com", "bitget.com"), ("web3.bybit.com", "bybit.com"),
+        }
+        observed = set()
+        for w in wallet:
+            wk, a = w.split(",")
+            for e in exchange:
+                ek, b = e.split(",")
+                if match_rule(a, e) or match_rule(b, w):
+                    self.assertEqual((wk, ek), ("DOMAIN-SUFFIX", "DOMAIN-SUFFIX"), (w, e))
+                    self.assertIn((a, b), exceptions, (w, e))
+                    observed.add((a, b))
+        self.assertEqual(observed, exceptions)
+        for child, parent in exceptions:
+            for host in (child, "api." + child):
+                self.assertEqual(route_domain(host), "冷钱包", host)
+            for host in (parent, "api." + parent):
+                self.assertEqual(route_domain(host), "交易所", host)
+
+    def test_crypto_scope_and_new_backend_routes(self):
+        expected = {
+            "solana.com": "冷钱包", "rpc.solana.com": "冷钱包",
+            "ethereum.org": "冷钱包", "binance.org": "冷钱包",
+            "bnbchain.org": "冷钱包", "token.im": "冷钱包",
+            "api.improd.pro": "冷钱包", "mainnet-bizapi.improd.top": "冷钱包",
+            "rpc.improd.works": "冷钱包", "web3.ldd678.com": "冷钱包",
+            "static-web3.w3-api.com": "冷钱包",
+            "app.bxjddjt.com": "交易所", "snssdk.zudanje.com": "交易所",
+            "social-normal-v3.panpno.com": "交易所", "apipro.ldd678.com": "交易所",
+            "app.smartappnet.net": "交易所", "app-fx-ws-g2.studiotv.net": "交易所",
+        }
+        for host, policy in expected.items():
+            with self.subTest(domain=host):
+                self.assertEqual(route_domain(host), policy)
+        for domain in ("polymarket.com", "polymarket.us", "kalshi.com", "axieinfinity.com",
+                       "stake.com", "rollbit.com", "bc.game", "roninchain.com", "immutable.com",
+                       "amazonaws.com", "cloudflare.com", "metaglide.org", "volces.com"):
+            for host in (domain, "api." + domain, "www." + domain):
+                with self.subTest(domain=host):
+                    self.assertNotIn(route_domain(host), ("冷钱包", "交易所"))
 
     def test_singbox_dns_detour_and_service_groups_resolve(self):
         source = {
