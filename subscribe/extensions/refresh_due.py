@@ -33,7 +33,7 @@ def should_start(event: str, runs: list[dict], current_id: int, now=None) -> tup
     for entry in runs:
         if not isinstance(entry, dict) or entry.get("id") == current_id:
             continue
-        if entry.get("head_branch") != "main" or entry.get("event") not in {"schedule", "workflow_dispatch"}:
+        if entry.get("head_branch") != "main" or entry.get("event") not in {"schedule", "workflow_dispatch", "push"}:
             continue
         created, finished = parsed_time(entry.get("created_at")), parsed_time(entry.get("updated_at"))
         status, conclusion = entry.get("status"), entry.get("conclusion")

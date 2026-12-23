@@ -104,7 +104,11 @@ def executewrapper(task_conf: TaskConfig) -> tuple[int, list[dict[str, object]]]
         return (-1, [])
 
     taskid = task_conf.taskid
-    proxies = execute(task_conf=task_conf)
+    try:
+        proxies = execute(task_conf=task_conf)
+    except Exception as exc:
+        logger.warning("来源任务 %s 处理失败（%s），继续其他来源", taskid, type(exc).__name__)
+        return (taskid, [])
     return (taskid, proxies)
 
 
@@ -159,12 +163,13 @@ def exists(tasks: list[TaskConfig], task: TaskConfig) -> bool:
     for item in tasks:
         left = task.nodes.subscribe_list()
         right = item.nodes.subscribe_list()
-        if left:
-            if left == right:
-                found = True
+        if task.nodes.uris or task.nodes.proxies or item.nodes.uris or item.nodes.proxies:
+            # An inline batch and a subscription often share an empty domain and index -1.
+            found = task.nodes == item.nodes
+        elif left or right:
+            found = left == right
         else:
-            if task.domain == item.domain and task.index == item.index:
-                found = True
+            found = task.domain == item.domain and task.index == item.index
 
         if found:
             if not item.rename:

@@ -115,13 +115,21 @@ def load_verified_nodes(gist_id: str, token: str) -> list[dict]:
     """
     if not gist_id or not token:
         return []
-    # Gist IDs are hexadecimal; avoid injecting paths into the API URL.
-    if not all(c in "0123456789abcdefABCDEF" for c in gist_id):
-        raise ValueError("Invalid Gist ID")
-    gist = json.loads(_read_url(f"https://api.github.com/gists/{gist_id}", token))
-    files = gist.get("files")
-    if not isinstance(files, dict):
+    return nodes_from_files(gist_files(gist_id, token))
+
+
+def gist_files(gist_id: str, token: str, revision: str = "") -> dict:
+    """One consistent view of all files at the requested revision."""
+    if not gist_id or any(c not in "0123456789abcdefABCDEF" for c in gist_id + revision):
+        raise ValueError("Invalid Gist ID or revision")
+    suffix = f"/{revision}" if revision else ""
+    gist = json.loads(_read_url(f"https://api.github.com/gists/{gist_id}{suffix}", token))
+    if not isinstance(gist, dict) or not isinstance(gist.get("files"), dict):
         raise ValueError("Malformed Gist response")
+    return gist["files"]
+
+
+def nodes_from_files(files: dict) -> list[dict]:
     history = files.get(SNAPSHOT)
     if isinstance(history, dict):
         payload = json.loads(_file_content(history))

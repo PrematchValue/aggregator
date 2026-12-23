@@ -1,0 +1,148 @@
+"""Fork-specific sources, verified history and publishing for process.py mode 0."""
+from __future__ import annotations
+
+import os
+import re
+from collections import Counter
+from pathlib import Path
+
+import subconverter
+import utils
+from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
+from crawl.helpers import naming_task
+from discovery import collect_airport, parse_records
+from extensions.geo_labels import label_verified_nodes
+from extensions.node_dns import log_stage, mask_credentials
+from extensions.profile_publish import publish_profiles
+from extensions.subscription_history import SubscriptionHistory
+from extensions.verified_nodes import gist_files, merge_candidates, nodes_from_files, snapshot_content
+from logger import logger
+from urlvalidator import isurl
+
+GROUP = "refresh"
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def configure(pc: ProcessConfig) -> None:
+    """Supply the existing Gist secrets only at runtime, before ProcessConfig.verify."""
+    link = os.getenv("GIST_LINK", "").strip()
+    token = os.getenv("GIST_PAT", "").strip()
+    if not token or not re.fullmatch(r"[\w-]+/[0-9a-fA-F]+", link):
+        raise ValueError("请检查 GIST_LINK 和 GIST_PAT")
+    if set(pc.groups) != {GROUP} or pc.storage.engine != "gist" or not pc.crawl or not pc.crawl.enable:
+        raise ValueError("Refresh 需要启用完整采集和独立的 Gist 输出组")
+    if pc.crawl.persist.subscribe or pc.crawl.persist.nodes:
+        raise ValueError("采集状态必须和通过验证的客户端配置一起发布")
+    group = pc.groups[GROUP]
+    if group.list_only or not {"clash", "surge"}.issubset(group.targets):
+        raise ValueError("需生成完整的 Clash、Surge 配置")
+    username, gist_id = link.split("/")
+    pc.storage.token = token
+    for target, filename in group.targets.items():
+        if filename != subconverter.get_filename(target):
+            raise ValueError("平台文件名与转换器不一致")
+        pc.storage.items[filename] = StorageItem(username=username, gist_id=gist_id, filename=filename)
+
+
+def discover(threads: int, display: bool) -> list[SiteConfig]:
+    """Retain the original directory and CUSTOMIZE_LINK inputs alongside Process sources."""
+    records = {}
+    try:
+        records.update(collect_airport(channel="jichang_list", page_num=500, num_threads=threads,
+                                      allow_gmail_alias=False, skip_captcha=True, display=display,
+                                      delimiter="@#@#") or {})
+    except Exception as exc:
+        logger.warning("站点目录暂不可用，继续处理其他来源（%s）", type(exc).__name__)
+    custom = os.getenv("CUSTOMIZE_LINK", "").strip()
+    if custom:
+        try:
+            data = utils.http_get(url=custom) if isurl(custom) else (ROOT / "data" / custom).read_text("utf-8")
+            records.update(parse_records(content=data, delimiter="@#@#"))
+        except Exception as exc:
+            logger.warning("自定义站点清单暂不可用（%s）", type(exc).__name__)
+    return [SiteConfig(name=naming_task(domain), domain=domain, push_to=[GROUP], coupon=record.coupon,
+                       invite_code=record.invite_code, api_prefix=record.api_prefix or "/api/v1/",
+                       skip_captcha=True) for domain, record in records.items()]
+
+
+class FullRefresh:
+    def __init__(self, pc: ProcessConfig, threads: int, display: bool):
+        self.group = pc.groups[GROUP]
+        item = pc.storage.items[self.group.targets["clash"]]
+        self.username, self.gist_id, self.token = item.username, item.gist_id, pc.storage.token
+        self.threads = threads
+        os.environ["AGGREGATOR_CAPTURE_NODE_DNS"] = "1"
+        files = gist_files(self.gist_id, self.token)
+        self.previous = nodes_from_files(files)
+        self.retire_legacy = "flclash-smart.yaml" in files
+        self.history = SubscriptionHistory.load(files, pc.crawl.max_fails)
+        self.history.recover(self.gist_id, self.token)
+        self.public = {url for site in pc.sites if site.enable for url in site.nodes.subscribe_list()}
+        old = self.history.validate(self.public, threads)
+        for index, url in enumerate(old):
+            pc.sites.append(SiteConfig(name=f"history-{index}", nodes=NodeInput(subscribe=url), push_to=[GROUP]))
+        logger.info("完整采集：公开订阅=%d，已有及找回订阅通过预检=%d，历史节点=%d",
+                    len(self.public), len(old), len(self.previous))
+        pc.sites.extend(discover(threads, display))
+
+    def prepare(self, proxies, tasks, datasets):
+        log_stage("采集后", proxies, logger.info)
+        counts = Counter()
+        productive = set()
+        for task in tasks:
+            result = datasets.get(task.taskid, [])
+            urls = set(task.nodes.subscribe_list())
+            if task.nodes.uris or task.nodes.proxies:
+                category = "公开单节点"
+            elif urls & self.public:
+                category = "公开源"
+            elif urls & self.history.recovered:
+                category = "找回订阅"
+            elif urls:
+                category = "现有订阅"
+            else:
+                category = "目录站点"
+            counts[category + "任务"] += 1
+            if result:
+                counts[category + "有结果"] += 1
+                counts[category + "节点"] += len(result)
+                productive.update(urls)
+                productive.update(p["sub"] for p in result if isinstance(p.get("sub"), str) and p["sub"])
+        self.shared = self.history.finish(productive)
+        counts.update(self.history.stats)
+        self.stats = counts
+        merged, recovered = merge_candidates(proxies, self.previous)
+        for node in merged:
+            # Neither a channel nor an old snapshot may bypass the live check.
+            node.pop("sub", None)
+            node["liveness"] = True
+        mask_credentials(merged)
+        log_stage("历史合并与去重后", merged, logger.info)
+        logger.info("节点复检：新获取=%d，历史候选=%d，额外找回=%d，合计=%d",
+                    len(proxies), len(self.previous), recovered, len(merged))
+        self.stats.update({"本轮获取": len(proxies), "历史节点额外找回": recovered, "合并去重": len(merged)})
+        self.report("完整采集与订阅复检", self.stats)
+        if not merged:
+            raise RuntimeError("新旧候选均为空，本轮不发布")
+        return merged
+
+    @staticmethod
+    def report(title, stats):
+        logger.info("%s：%s", title, "，".join(f"{k}={v}" for k, v in stats.items()))
+        if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"\n### {title}\n\n|项目|数量|\n|---|---:|\n")
+                for name, value in stats.items():
+                    f.write(f"|{name}|{value}|\n")
+
+    def publish(self, live, converter):
+        log_stage("连通性检测后", live, logger.info)
+        if not live:
+            raise RuntimeError("没有节点通过连通性检测，保留上次订阅和快照")
+        nodes, geo = label_verified_nodes(live, num_threads=self.threads)
+        self.report("连通与出口检测", {"连通通过": len(live), "未知地区剔除": geo["unknown"], "最终可用": len(nodes)})
+        if not nodes:
+            raise RuntimeError("无法确认出口地区，保留上次订阅和快照")
+        self.shared["verified-nodes.json"] = {"content": snapshot_content(nodes)}
+        publish_profiles(nodes, self.group.targets, converter, self.username, self.gist_id, self.token,
+                         shared=self.shared, retire_legacy=self.retire_legacy, require_primary=True)

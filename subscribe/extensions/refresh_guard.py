@@ -59,7 +59,7 @@ def should_dispatch_backup(runs: list[dict], now: datetime, job_result,
     for r in runs:
         if not isinstance(r, dict) or r.get("id") == current_id:
             continue
-        if r.get("head_branch") != "main" or r.get("event") not in {"schedule", "workflow_dispatch"}:
+        if r.get("head_branch") != "main" or r.get("event") not in {"schedule", "workflow_dispatch", "push"}:
             continue
         when = parse_utc(r.get("created_at"))
         if when is None or when > now:

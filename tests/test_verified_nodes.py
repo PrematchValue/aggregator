@@ -88,7 +88,8 @@ class VerifiedHistoryTests(unittest.TestCase):
                         source.index('clash.generate_config(workspace'))
         self.assertIn('snapshot_content(nodes)', source)
         self.assertIn('shared["verified-nodes.json"]', source)
-        self.assertIn('push_client.push_to(', source)
+        self.assertIn('publish_profiles(nodes,', source)
+        self.assertIn('push_client.push_to(', (ROOT / 'subscribe/extensions/profile_publish.py').read_text('utf-8'))
 
 
 if __name__ == '__main__':

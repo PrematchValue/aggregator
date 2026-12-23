@@ -1,5 +1,9 @@
 name: Refresh
 on:
+  # Apply a new source registry on main without waiting for a scheduled cycle.
+  push:
+    branches: [main]
+    paths: ['subscribe/extensions/refresh.json']
   schedule:
     - cron: "17 */4 * * *"
   workflow_dispatch:
@@ -21,9 +25,6 @@ permissions:
 
 env:
   TZ: Asia/Shanghai
-  GIST_PAT: ${{ secrets.GIST_PAT }}
-  GIST_LINK: ${{ secrets.GIST_LINK }}
-  CUSTOMIZE_LINK: ${{ secrets.CUSTOMIZE_LINK }}
   ENABLE_SPECIAL_PROTOCOLS: ${{ vars.ENABLE_SPECIAL_PROTOCOLS }}
   AGGREGATOR_ALLOW_TOKENIZED_DNS: ${{ vars.AGGREGATOR_ALLOW_TOKENIZED_DNS }}
 
@@ -58,10 +59,9 @@ jobs:
           architecture: x64
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - name: Validate Gist credentials
-        shell: bash
-        run: |
-          test -n "$GIST_PAT" && test -n "$GIST_LINK"
-          [[ "$GIST_LINK" =~ ^[^/]+/[^/]+$ ]]
-      - name: Upstream full discovery, liveness, egress labels, conversion and publication
-        run: python -u subscribe/collect.py --all --overwrite --pages 500 --skip-captcha --geo-rename -t clash v2ray singbox surge
+      - name: 完整多源采集、历史复检、出口检测与分平台发布
+        env:
+          GIST_PAT: ${{ secrets.GIST_PAT }}
+          GIST_LINK: ${{ secrets.GIST_LINK }}
+          CUSTOMIZE_LINK: ${{ secrets.CUSTOMIZE_LINK }}
+        run: python -u subscribe/process.py --full-refresh -m 0 -s subscribe/extensions/refresh.json --no-skip-alive-check

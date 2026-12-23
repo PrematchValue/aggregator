@@ -124,7 +124,8 @@ def extract_subscribes(
             try:
                 groups = re.findall(PROTOCOL_REGEX, content, flags=re.I)
                 if groups:
-                    uris.extend([x.lower().strip() for x in groups if x])
+                    # URI payloads contain case-sensitive credentials and encodings.
+                    uris.extend([x.strip() for x in groups if x])
             except Exception:
                 logger.error("[ExtractError] failed to extract single proxy")
 

@@ -6,9 +6,7 @@ import yaml
 
 from .profile_layout import REGIONS, SPECIAL, SPECIAL_AUTO, FALLBACK, _replace_yaml_root_group
 
-SMART_OUTPUTS = (("clash-smart", "clash-smart.yaml"),
-                 ("flclash-smart", "flclash-smart.yaml"))
-REGION_SMART = {name: name.removesuffix("节点") + "Smart" for name, _ in REGIONS}
+SMART_OUTPUTS = (("clash-smart", "clash-smart.yaml"),)
 SPECIAL_SMART = "特殊Smart"
 
 
@@ -47,14 +45,11 @@ def derive_smart_profile(profile: str, variant: str) -> str:
     if SPECIAL in by_name and (by_name[SPECIAL]["type"] != "select" or
                               by_name[SPECIAL_AUTO]["proxies"] != by_name[SPECIAL]["proxies"]):
         raise ValueError("invalid special region members")
-    enabled = [name for name in REGION_SMART if name in by_name]
+    enabled = [name for name, _ in REGIONS if name in by_name]
     expected = [*enabled, *([SPECIAL_AUTO] if SPECIAL in by_name else [])]
     if not expected or by_name[FALLBACK]["type"] != "fallback" or by_name[FALLBACK]["proxies"] != expected:
         raise ValueError("unexpected standard fallback members")
-    dual = variant == "flclash-smart"
     renamed = {SPECIAL_AUTO: SPECIAL_SMART}
-    if dual:
-        renamed.update({name: REGION_SMART[name] for name in enabled})
     new_names = {renamed[name] for name in expected if name in renamed}
     if new_names.intersection(nodes | set(by_name)):
         raise ValueError("Smart policy name collision")
@@ -67,12 +62,7 @@ def derive_smart_profile(profile: str, variant: str) -> str:
             if group["type"] != "url-test" or not set(group["proxies"]) <= nodes or "国内直连" in group["proxies"]:
                 raise ValueError(f"invalid automatic policy: {name}")
             smart_name = renamed.get(name, name)
-            if dual and name != SPECIAL_AUTO:
-                # Explicitly preserve icon on both layers. The UI renders the
-                # select layer; the core executes the Smart child.
-                groups.append({"name": name, "type": "select", "icon": group["icon"],
-                               "proxies": [smart_name, *group["proxies"]]})
-            groups.append(_smart(group, smart_name, hidden=dual or name == SPECIAL_AUTO))
+            groups.append(_smart(group, smart_name, hidden=name == SPECIAL_AUTO))
         elif name == FALLBACK:
             updated = deepcopy(group)
             updated.update(proxies=[renamed.get(n, n) for n in expected], hidden=True, lazy=False)

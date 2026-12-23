@@ -44,7 +44,7 @@ class SurgePolicyPathTests(unittest.TestCase):
             proxy_lines_only('HK = ss, a, 80\nhk = ss, b, 80')
 
     def test_source_has_both_gist_artifacts(self):
-        source = (ROOT / 'subscribe/collect.py').read_text(encoding='utf-8')
+        source = (ROOT / 'subscribe/extensions/profile_publish.py').read_text(encoding='utf-8')
         self.assertIn("if 'surge.conf' in records:", source)
         self.assertIn("records['surge-proxy.conf'] = provider_path", source)
         self.assertIn("records.pop('surge.conf', None)", source)
@@ -88,7 +88,7 @@ class SurgeManagedGistTests(unittest.TestCase):
                 "PrematchValue", "0123456789abcdef")
 
     def test_collect_repairs_managed_url_without_changing_pref(self):
-        code = (ROOT / "subscribe/collect.py").read_text(encoding="utf-8")
+        code = (ROOT / "subscribe/extensions/profile_publish.py").read_text(encoding="utf-8")
         self.assertIn('from surge_provider import fix_managed_gist_url', code)
         self.assertIn('profile = fix_managed_gist_url(profile, username, gist_id)', code)
         settings = (ROOT / "subconverter/pref.toml").read_text(encoding="utf-8")

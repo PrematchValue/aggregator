@@ -35,8 +35,8 @@ class FlagPassthroughTests(unittest.TestCase):
 
     def test_collect_passes_preserve_mode_for_geo_routing(self):
         root = Path(__file__).resolve().parents[1]
-        collect_code = Path(root, 'subscribe', 'collect.py').read_text(encoding='utf8')
-        self.assertIn("None if getattr(args, 'geo_rename', False) else True", collect_code)
+        collect_code = Path(root, 'subscribe', 'extensions', 'profile_publish.py').read_text(encoding='utf8')
+        self.assertIn("None if geo_rename else True", collect_code)
         self.assertNotIn("not getattr(args, 'geo_rename', False), t[3]", collect_code)
 
 

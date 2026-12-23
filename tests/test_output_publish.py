@@ -37,7 +37,7 @@ class IndependentPublishTests(unittest.TestCase):
         self.assertEqual(len(publication_groups(TARGETS, records)), 4)
 
     def test_collect_only_publishes_validated_targets(self):
-        code = (ROOT / "subscribe/collect.py").read_text(encoding="utf-8")
+        code = (ROOT / "subscribe/extensions/profile_publish.py").read_text(encoding="utf-8")
         self.assertIn("from output_publish import publication_groups", code)
         self.assertIn("failed_targets[target_name]", code)
         self.assertIn('group=target_name', code)
@@ -59,7 +59,10 @@ class IndependentPublishTests(unittest.TestCase):
 
     def test_singbox_remains_in_refresh_targets(self):
         wf = (ROOT / ".github/workflows/refresh.yaml").read_text(encoding="utf-8")
-        self.assertIn('-t clash v2ray singbox surge', wf)
+        import json
+        self.assertIn('subscribe/process.py --full-refresh', wf)
+        profile = json.loads((ROOT / "subscribe/extensions/refresh.json").read_text())
+        self.assertEqual(list(profile["groups"]["refresh"]["targets"]), ["clash", "v2ray", "singbox", "surge"])
 
 
 if __name__ == "__main__":

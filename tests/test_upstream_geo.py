@@ -47,12 +47,14 @@ class GeoLabelTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_full_refresh_reuses_upstream_collector(self):
+    def test_full_refresh_uses_process_with_egress_checks(self):
         content = (Path(__file__).resolve().parents[1] / ".github/workflows/refresh.yaml").read_text()
         self.assertIn('17 */4 * * *', content)
         self.assertNotIn('47 */4 * * *', content)
         self.assertFalse((Path(__file__).resolve().parents[1] / ".github/workflows/refresh-backup.yaml").exists())
-        self.assertIn(' --geo-rename ', content)
+        self.assertIn('subscribe/process.py --full-refresh', content)
+        self.assertNotIn('subscribe/collect.py', content)
+        self.assertIn('label_verified_nodes(', (Path(__file__).resolve().parents[1] / "subscribe/extensions/full_refresh.py").read_text())
         self.assertNotIn('--stage-output', content)
         self.assertNotIn('--publish-stage', content)
         self.assertNotIn('--max-candidates', content)

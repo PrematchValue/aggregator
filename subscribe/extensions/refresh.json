@@ -1,0 +1,49 @@
+{
+  "sites": [
+    {
+      "name": "haiwanai",
+      "subscribe": "https://raw.githubusercontent.com/haiwanai/free-nodes/main/sub.yaml",
+      "push_to": ["refresh"]
+    },
+    {
+      "name": "zhuhaiuk",
+      "subscribe": "https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/clash_config.yaml",
+      "push_to": ["refresh"]
+    },
+    {
+      "name": "nostalume",
+      "subscribe": "https://raw.githubusercontent.com/nostalume/FreeNodes/HEAD/nodes/merged.yaml",
+      "push_to": ["refresh"]
+    }
+  ],
+  "crawl": {
+    "enable": true,
+    "include_nodes": true,
+    "max_fails": 6,
+    "task": {"push_to": ["refresh"], "check_alive": true},
+    "pages": [
+      {
+        "url": [
+          "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/README.md",
+          "https://raw.githubusercontent.com/free-nodes/v2rayfree/main/README.md"
+        ],
+        "include": "https://raw[.]githubusercontent[.]com/(?:Pawdroid/Free-servers|free-nodes/v2rayfree)/main/sub(?![a-zA-Z0-9._/-])",
+        "exclude": "^(?!https://raw[.]githubusercontent[.]com/(?:Pawdroid/Free-servers|free-nodes/v2rayfree)/main/sub$)",
+        "push_to": ["refresh"]
+      }
+    ]
+  },
+  "groups": {
+    "refresh": {
+      "list_only": false,
+      "targets": {
+        "clash": "clash.yaml",
+        "v2ray": "v2ray.txt",
+        "singbox": "singbox.json",
+        "surge": "surge.conf"
+      }
+    }
+  },
+  "storage": {"engine": "gist"},
+  "delay": 5000
+}

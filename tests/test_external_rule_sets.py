@@ -41,7 +41,7 @@ class ExternalRulesTests(unittest.TestCase):
         self.assertTrue(read_rules('rules/auto/GlobalProxy.list'))
 
     def test_clash_mi_uses_inline_subconverter_rules(self):
-        collect = (ROOT / 'subscribe/collect.py').read_text('utf-8')
+        collect = (ROOT / 'subscribe/extensions/profile_publish.py').read_text('utf-8')
         self.assertNotIn('externalize_clash(updated)', collect)
         self.assertIn("target_name == 'surge'", collect)
         self.assertIn('externalize_surge(updated)', collect)
@@ -98,7 +98,7 @@ class ExternalRulesTests(unittest.TestCase):
         self.assertIn('subscribe/external_rule_sets.py',weekly)
         self.assertIn('subconverter/rules/export/singbox',weekly)
         self.assertIn('subconverter/rules/custom',weekly)
-        collect = (ROOT / 'subscribe/collect.py').read_text('utf-8')
+        collect = (ROOT / 'subscribe/extensions/profile_publish.py').read_text('utf-8')
         for func in ('externalize_surge','externalize_singbox'):
             self.assertIn(func, collect)
 

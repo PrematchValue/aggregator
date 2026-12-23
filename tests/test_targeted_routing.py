@@ -202,7 +202,7 @@ class TargetedRoutingTests(unittest.TestCase):
         self.assertIn('\"detour\": \"节点选择\"', template)
         pref = (ROOT / "subconverter/pref.toml").read_text(encoding="utf-8")
         self.assertIn("singbox_add_clash_modes = false", pref)
-        collect = (ROOT / "subscribe/collect.py").read_text(encoding="utf-8")
+        collect = (ROOT / "subscribe/extensions/profile_publish.py").read_text(encoding="utf-8")
         self.assertIn("apply_singbox_layout(profile)", collect)
 
     def test_singbox_fail_closed_on_missing_dns_or_invalid_route(self):

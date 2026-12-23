@@ -78,7 +78,7 @@ class PushTo(object):
 
         try:
             request = urllib.request.Request(url=url, data=data, headers=headers, method=self.method)
-            response = urllib.request.urlopen(request, timeout=60, context=utils.CTX)
+            response = urllib.request.urlopen(request, timeout=60, context=None if self.name == "gist" else utils.CTX)
             if self._is_success(response):
                 logger.info(f"[PushSuccess] push subscribes information to {self.name} successed, group=[{group}]")
                 return True
@@ -99,7 +99,7 @@ class PushTo(object):
                     except Exception:
                         message = "cannot read error messgae from response"
                     logger.error(
-                        f"[PushError] request failed, code: {code}, url: {url}; response details withheld"
+                        f"[PushError] request failed, code: {code}, destination: {self.name}; response details withheld"
                     )
             except Exception:
                 logger.error(f"[PushError] failed to process exception: {traceback.format_exc()}")

@@ -197,6 +197,7 @@ def check_status(
     spare_time: float = 0,
     tolerance: float = 0,
     connectable: bool = False,
+    retry_not_found: bool = False,
 ) -> tuple[bool, bool]:
     """
     url: subscription link
@@ -264,7 +265,8 @@ def check_status(
         except:
             message = ""
 
-        expired = e.code == 404 or "token is error" in message
+        # Some subscription hosts temporarily return a generic 404 page.
+        expired = e.code == 410 or (e.code == 404 and not retry_not_found) or "token is error" in message.lower()
         if not expired and e.code in [403, 503]:
             return check_status(
                 url=url,
@@ -273,6 +275,7 @@ def check_status(
                 spare_time=spare_time,
                 tolerance=tolerance,
                 connectable=connectable,
+                retry_not_found=retry_not_found,
             )
 
         return False, expired
@@ -284,6 +287,7 @@ def check_status(
             spare_time=spare_time,
             tolerance=tolerance,
             connectable=connectable,
+            retry_not_found=retry_not_found,
         )
     except Exception as e:
         logger.debug(f"[Validate] unexpected error for {utils.mask(url)}: {e}")

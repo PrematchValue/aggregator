@@ -43,6 +43,7 @@ def load_configs(
     display: bool = True,
     retry: int = 3,
     mode: int = 0,
+    refresh: bool = False,
 ) -> ProcessConfig:
     from crawl.engine import run
 
@@ -62,10 +63,14 @@ def load_configs(
         else:
             localfile = os.path.abspath(url)
             if os.path.exists(localfile) and os.path.isfile(localfile):
-                raw = json.loads(open(localfile, "r", encoding="utf8").read())
+                with open(localfile, encoding="utf8") as source:
+                    raw = json.load(source)
                 os.environ["SUBSCRIBE_CONF"] = localfile
 
         config = ProcessConfig.parse(raw or {})
+        if refresh:
+            from extensions.full_refresh import configure
+            configure(config)
         pushtool = push.get_instance(config.storage)
         config.verify(pushtool)
         crawl_enabled = bool(config.crawl and config.crawl.enable)
@@ -86,10 +91,10 @@ def load_configs(
         sys.exit(e.code)
     except ValueError as e:
         logger.error(f"invalid configuration: {e}")
-        sys.exit(0)
+        sys.exit(1)
     except Exception:
         logger.error(f"occur error when load task config:\n{traceback.format_exc()}")
-        sys.exit(0)
+        sys.exit(1)
 
 
 def assign(
@@ -158,6 +163,9 @@ def aggregate(args: argparse.Namespace) -> None:
 
     # parse config
     server = utils.trim(args.server) or os.environ.get("SUBSCRIBE_CONF", "").strip()
+    refresh = getattr(args, "refresh", False)
+    if refresh and (args.mode != 0 or args.check or args.skip_alive_check or not os.path.isfile(server)):
+        raise ValueError("Refresh 必须使用本地完整配置、模式 0 和连通性检测")
     process_config = load_configs(
         url=server,
         only_check=args.check,
@@ -165,7 +173,12 @@ def aggregate(args: argparse.Namespace) -> None:
         display=display,
         retry=retry,
         mode=args.mode,
+        refresh=refresh,
     )
+    session = None
+    if refresh:
+        from extensions.full_refresh import FullRefresh
+        session = FullRefresh(process_config, args.num, display)
 
     pushtool = push.get_instance(process_config.storage)
 
@@ -174,15 +187,20 @@ def aggregate(args: argparse.Namespace) -> None:
         pc=process_config,
         retry=retry,
         bin_name=subconverter_bin,
-        remain=not args.overwrite,
+        remain=not (args.overwrite or refresh),
         pushtool=pushtool,
         only_check=args.check,
         rigid=not args.flexible,
         special_protocols=args.special_protocols,
     )
-    if not tasks:
+    if session:
+        # A single output group can still recover when only the verified snapshot survives.
+        groups.setdefault("refresh", [])
+        if set(groups) != {"refresh"}:
+            raise ValueError("Refresh 的采集任务包含未知分组")
+    elif not tasks:
         logger.error("cannot found any valid config, exit")
-        sys.exit(0)
+        sys.exit(1)
 
     # fetch all subscriptions
     generate_conf = os.path.join(PATH, "subconverter", "generate.ini")
@@ -190,7 +208,7 @@ def aggregate(args: argparse.Namespace) -> None:
         os.remove(generate_conf)
 
     logger.info(f"start fetch all subscriptions, count: [{len(tasks)}]")
-    results = utils.multi_process_run(func=workflow.executewrapper, tasks=tasks)
+    results = pipeline.execute_tasks(tasks) if tasks else []
 
     subscribes, datasets = {}, {}
     for i in range(len(results)):
@@ -205,12 +223,14 @@ def aggregate(args: argparse.Namespace) -> None:
         datasets[data[0]] = data[1]
 
     for k, v in groups.items():
-        if not v:
+        if not v and not session:
             logger.error(f"task is empty, group=[{k}]")
             continue
 
         arrays = [datasets.get(x, []) for x in v]
         proxies = list(itertools.chain.from_iterable(arrays))
+        if session:
+            proxies = session.prepare(proxies, tasks, datasets)
         if len(proxies) == 0:
             logger.error(f"exit because cannot fetch any proxy node, group=[{k}]")
             continue
@@ -231,6 +251,10 @@ def aggregate(args: argparse.Namespace) -> None:
             skip=args.skip_alive_check,
             group=k,
         )
+
+        if session:
+            session.publish(nochecks, subconverter_bin)
+            return
 
         for item in nochecks:
             item.pop("sub", "")
@@ -458,5 +482,7 @@ if __name__ == "__main__":
         help="test url",
     )
 
+    parser.add_argument("--full-refresh", dest="refresh", action="store_true",
+                        help="use the full crawl and verified client publishing workflow")
     args = parser.parse_args()
     aggregate(args=args)

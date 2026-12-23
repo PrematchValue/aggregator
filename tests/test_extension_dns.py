@@ -244,7 +244,7 @@ dns:
                 self.assertTrue(all(nd.KEY not in n for n in geo['proxies']))
 
     def test_merge_contract_wiring(self):
-        collect=(ROOT/'subscribe/collect.py').read_text('utf-8')
+        collect=(ROOT/'subscribe/collect.py').read_text('utf-8') + (ROOT/'subscribe/extensions/profile_publish.py').read_text('utf-8')
         self.assertLess(collect.index('AGGREGATOR_CAPTURE_NODE_DNS'),collect.index('pipeline.execute_tasks(tasks)'))
         self.assertLess(collect.index('merge_candidates(proxies, previous)'),collect.index('clash.generate_config(workspace'))
         for term in ('snapshot_content(nodes)','clean_nodes(nodes)','apply_clash_profile(updated, nodes)','apply_surge_profile(updated, nodes)'):
@@ -362,7 +362,7 @@ class SourceDNSWiringAndIconTests(unittest.TestCase):
         airport=(ROOT/'subscribe/airport.py').read_text('utf-8')
         self.assertIn('source_url=url,',airport)
         self.assertIn('enrich_subscription(original_dns_source, nodes, source_url, utils.http_get, logger.info)',airport)
-        collector=(ROOT/'subscribe/collect.py').read_text('utf-8')
+        collector=(ROOT/'subscribe/collect.py').read_text('utf-8') + (ROOT/'subscribe/extensions/profile_publish.py').read_text('utf-8')
         for label in ('采集后','历史合并与去重后','连通性检测后','出口地区确认后'):
             self.assertIn(f'log_stage("{label}"',collector)
         weekly=(ROOT/'.github/workflows/collect.yaml').read_text('utf-8')

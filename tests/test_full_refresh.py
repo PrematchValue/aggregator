@@ -1,0 +1,261 @@
+"""Network-free tests of the production Process path, Gist migration and publishing."""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from unittest.mock import patch
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "subscribe"))
+import process
+import workflow
+from crawl import helpers
+from extensions import full_refresh as full, profile_publish as output, subscription_history as history
+from extensions.verified_nodes import snapshot_content
+
+CONF = ROOT / "subscribe/extensions/refresh.json"
+OLD = "https://source.example/sub/OLD"
+LOST = "https://source.example/sub/LOST"
+LATE = "https://source.example/sub/SLOW"
+SITE = "https://source.example/sub/NEW"
+TOKEN = "fixture-value"
+ENV = {"GIST_LINK": "owner/abcdef0123456789", "GIST_PAT": TOKEN, "CUSTOMIZE_LINK": "",
+       "GITHUB_STEP_SUMMARY": "", "GITHUB_ACTIONS": "false"}
+
+
+def source_files(*urls):
+    return {history.SOURCES: {"content": "\n".join(urls)}}
+
+
+def node(host, **props):
+    return dict(name=host, type="trojan", server=host, port=443, password="fixture", **props)
+
+
+class PoolTests(unittest.TestCase):
+    def test_pages_dates_dedup_and_rolling_migration(self):
+        first = [{"version": "a" * 40, "committed_at": "2026-12-15T11:55:00Z"}] * 100
+        second = [{"version": "b" * 40, "committed_at": "2026-12-15T03:54:00Z"},
+                  {"version": "c" * 40, "committed_at": "2026-12-10T20:00:00Z"}]
+        pool = history.SubscriptionHistory.load(source_files(OLD), 6)
+        with patch.object(history, "_read_url", side_effect=[json.dumps(first), json.dumps(second)]) as fetch, \
+             patch.object(history, "gist_files", return_value=source_files(LOST, OLD)) as get:
+            pool.recover("abc", TOKEN)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertIn("page=2", fetch.call_args_list[-1].args[0])
+            self.assertEqual([c.args[2] for c in get.call_args_list], ["b" * 40, "c" * 40])
+            self.assertEqual(pool.recovered, {LOST})
+            files = pool.finish({OLD, LOST})
+            current = history.SubscriptionHistory.load(files, 6)
+            current.recover("abc", TOKEN)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(current.current, {OLD, LOST})
+
+    def test_error_reading_history_is_retried_without_erasing_current(self):
+        pool = history.SubscriptionHistory.load(source_files(OLD), 6)
+        with patch.object(history, "_read_url", side_effect=OSError):
+            pool.recover("abc", TOKEN)
+        self.assertFalse(pool.completed)
+        self.assertEqual(pool.stats["历史待读取"], 2)
+        self.assertEqual(history.SubscriptionHistory.load(pool.finish({OLD}), 6).current, {OLD})
+
+    def test_slow_source_survives_six_retries_and_resets_on_success(self):
+        pool = history.SubscriptionHistory.load(source_files(LATE), 6)
+        for attempt in range(6):
+            with patch.object(history, "check_status", side_effect=TimeoutError):
+                self.assertEqual(pool.validate(set(), 4), [])
+            data = pool.finish(set())
+            self.assertNotIn(LATE, data[history.HEALTH]["content"])
+            pool = history.SubscriptionHistory.load(data, 6)
+            self.assertEqual(pool.current, {LATE})
+            self.assertEqual(list(pool.failures.values()), [attempt + 1])
+        self.assertFalse(history.SubscriptionHistory.load(pool.finish(set()), 6).current)
+        reset = history.SubscriptionHistory.load(pool.finish({LATE}), 6)
+        self.assertFalse(reset.failures)
+        self.assertEqual(reset.current, {LATE})
+
+    def test_expired_is_removed_but_parse_failure_is_retryable(self):
+        pool = history.SubscriptionHistory.load(source_files(OLD, LOST, LATE), 6)
+        with patch.object(history, "check_status", side_effect=lambda u, **kw: (u != OLD, u == OLD)) as check:
+            self.assertEqual(pool.validate({LOST}, 2), [LATE])
+            self.assertEqual(check.call_count, 2)
+        updated = history.SubscriptionHistory.load(pool.finish({LOST, SITE}), 6)
+        self.assertEqual(updated.current, {LOST, SITE, LATE})
+        self.assertEqual(list(updated.failures.values()), [1])
+
+    def test_404_is_temporary_unless_explicitly_invalid(self):
+        for code, message, expired in [(404, b"not found", False), (410, b"", True),
+                                       (404, b"token is error", True), (503, b"", False)]:
+            with self.subTest(code=code, message=message):
+                def fail(*a, **kw):
+                    raise HTTPError(OLD, code, "test", {}, io.BytesIO(message))
+                with patch.object(helpers.urllib.request, "urlopen", side_effect=fail):
+                    self.assertEqual(history._probe(OLD), (False, expired))
+
+    def test_broken_state_cannot_overwrite_history(self):
+        with self.assertRaises(ValueError):
+            history.SubscriptionHistory.load({history.HEALTH: {"content": "{}"}}, 6)
+        with self.assertRaises(ValueError):
+            history.SubscriptionHistory.load(source_files("not a source list"), 6)
+
+    def test_truncated_gist_uses_approved_raw_host(self):
+        files = {history.SOURCES: {"truncated": True, "raw_url": "https://untrusted.example/sub"}}
+        with self.assertRaises(ValueError):
+            history.SubscriptionHistory.load(files, 6)
+
+
+class ProcessIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, ENV))
+        self.tmp = Path(self.enterContext(TemporaryDirectory()))
+        (self.tmp / "subconverter").mkdir()
+        self.enterContext(patch.object(process, "PATH", str(self.tmp)))
+        self.enterContext(patch.object(output, "PATH", str(self.tmp)))
+        self.enterContext(patch.object(output, "DATA_BASE", str(self.tmp / "data")))
+        self.enterContext(patch("airport.is_mihomo", return_value=True))
+        self.enterContext(patch("crawl.engine.check_status", return_value=(True, False)))
+        self.enterContext(patch("utils.http_get", side_effect=self.public_page))
+        self.args = argparse.Namespace(server=str(CONF), refresh=True, mode=0, check=False, skip_alive_check=False,
+                                       overwrite=False, retry=3, num=4, invisible=True, flexible=False,
+                                       special_protocols=True, timeout=5000, url="https://example.org/")
+        self.calls = []
+
+    @staticmethod
+    def public_page(url, **kw):
+        return (url.removesuffix("README.md") + "sub\n" + url.removesuffix("README.md") + "sub.png\n"
+                "trojan://AbcXyZ01@test.example:443#MixedCase\n"
+                "https://excluded.example/sub/" + "a" * 32)
+
+    def test_config_reaches_engine_and_assign_preserves_inline_task(self):
+        pc = process.load_configs(str(CONF), display=False, refresh=True)
+        self.assertEqual(pc.storage.token, TOKEN)
+        self.assertEqual(pc.storage.items["clash.yaml"].gist_id, "abcdef0123456789")
+        tasks, grouped = process.assign(pc, 3, "converter", False, process.push.get_instance(pc.storage))
+        urls = [u for t in tasks for u in t.nodes.subscribe_list()]
+        self.assertEqual(len(urls), 5)
+        self.assertTrue(all(u.startswith("https://raw.githubusercontent.com/") for u in urls))
+        self.assertEqual([u for t in tasks for u in t.nodes.uris], ["trojan://AbcXyZ01@test.example:443#MixedCase"])
+        self.assertEqual(grouped["refresh"], [t.taskid for t in tasks])
+
+    def test_unsafe_modes_fail_before_fetch(self):
+        for key, value in [("check", True), ("skip_alive_check", True), ("mode", 2), ("mode", 1)]:
+            args = argparse.Namespace(**vars(self.args))
+            setattr(args, key, value)
+            with self.assertRaises(ValueError):
+                process.aggregate(args)
+        with patch.dict(os.environ, {"GIST_PAT": ""}), self.assertRaises(SystemExit) as ex:
+            process.aggregate(self.args)
+        self.assertEqual(ex.exception.code, 1)
+
+    def test_task_exception_does_not_abandon_other_sources(self):
+        task = workflow.TaskConfig(name="mock", taskid=4, bin_name="fixture")
+        with patch.object(workflow, "execute", side_effect=ValueError("invalid subscription")):
+            self.assertEqual(workflow.executewrapper(task), (4, []))
+
+    def test_public_and_history_survive_directory_failure(self):
+        with patch.object(full, "collect_airport", side_effect=TimeoutError):
+            self.assertEqual(full.discover(2, False), [])
+
+    def fake_converter(self, binname, artifact):
+        folder = self.tmp / "subconverter"
+        nodes = yaml.safe_load((folder / "proxies.yaml").read_text())["proxies"]
+        tag = nodes[0]["name"]
+        if artifact == "convert_clash":
+            body = yaml.safe_dump({"proxies": nodes, "proxy-groups": [], "rules": ["MATCH,漏网之鱼"]},
+                                  allow_unicode=True, sort_keys=False)
+            (folder / "clash.yaml").write_text(body)
+        elif artifact == "convert_surge":
+            (folder / "surge.conf").write_text(
+                f"[General]\n[Proxy]\n{tag} = trojan, x.example, 443, password=test\n[Rule]\nFINAL,DIRECT\n")
+        elif artifact == "convert_singbox":
+            (folder / "singbox.json").write_text(json.dumps({
+                "dns": {"servers": [{"type": "https", "tag": "dns_proxy", "server": "1.1.1.1"}]},
+                "outbounds": [{"type": "trojan", "tag": tag, "server": "x.example"}], "route": {"rules": []}}))
+        elif artifact == "convert_v2ray":
+            (folder / "v2ray.txt").write_text("")
+        else:
+            raise AssertionError(artifact)
+        return True
+
+    def exercise(self, *, alive=True, smart=True, known=True):
+        old = source_files(OLD, LATE)
+        old["verified-nodes.json"] = {"content": snapshot_content([node("y.example"), node("z.example")])}
+        old["flclash-smart.yaml"] = {"content": "legacy"}
+        self.enterContext(patch.object(full, "gist_files", return_value=old))
+        self.enterContext(patch.object(history, "_versions", return_value={history.ANCHORS[0]: "a" * 40}))
+        self.enterContext(patch.object(history, "gist_files", return_value=source_files(LOST)))
+        self.enterContext(patch.object(history, "_probe", side_effect=lambda u: (u != LATE, False)))
+        self.enterContext(patch.object(full, "collect_airport", return_value={}))
+        def fake_execute(task_conf):
+            source = task_conf.nodes.subscribe_list()
+            if source == [LOST]:
+                return [node("x.example", sub=LOST, liveness=False)]
+            if source == [OLD]:
+                return [node("y.example", sub=OLD, liveness=False)]
+            return []
+        self.enterContext(patch("workflow.execute", side_effect=fake_execute))
+        self.enterContext(patch("utils.multi_process_run", side_effect=lambda func, tasks: list(map(func, tasks))))
+        self.enterContext(patch("utils.chmod"))
+        self.enterContext(patch("pipeline.subprocess.Popen"))
+        self.enterContext(patch("pipeline.time.sleep"))
+        self.checked = set()
+        def check(p, *args):
+            self.checked.add(p["server"])
+            return alive and p["server"] != "z.example"
+        self.enterContext(patch("clash.check", side_effect=check))
+        def locate(batch, num_threads):
+            selected = [dict(n, name="🇯🇵 日本 001") for n in batch if n["server"] == "x.example" and known]
+            return selected, {"checked": len(batch), "unknown": len(batch) - len(selected)}
+        self.enterContext(patch.object(full, "label_verified_nodes", side_effect=locate))
+        self.enterContext(patch("subconverter.convert", side_effect=self.fake_converter))
+        def capture(**kwargs):
+            self.calls.append((kwargs["group"], kwargs["payload"]["files"]))
+            return True
+        self.enterContext(patch("push.PushToGist.push_to", side_effect=capture))
+        if not smart:
+            self.enterContext(patch("extensions.smart_profiles.derive_smart_profile", side_effect=ValueError))
+        process.aggregate(self.args)
+
+    def test_full_pipeline_merge_check_geolocate_and_atomic_retirement(self):
+        self.exercise()
+        self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
+        groups = dict(self.calls)
+        self.assertEqual(set(groups), {"clash", "clash-smart", "singbox", "surge"})
+        self.assertEqual(set(groups["surge"]), {"surge.conf", "surge-proxy.conf", "surge-node-dns.sgmodule"})
+        self.assertEqual(set(groups["clash-smart"]), {"flclash-smart.yaml", "clash-smart.yaml"})
+        self.assertIsNone(groups["clash-smart"]["flclash-smart.yaml"])
+        state = history.SubscriptionHistory.load(groups["clash"], 6)
+        self.assertEqual(state.current, {OLD, LATE, LOST})
+        self.assertEqual(len(state.failures), 1)
+        saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"]
+        self.assertEqual([n["server"] for n in saved], ["x.example"])
+        self.assertNotIn("sub", saved[0])
+        for fmt, typ in [("clash", "url-test"), ("clash-smart", "smart")]:
+            content = groups[fmt][fmt + ".yaml"]["content"]
+            self.assertNotIn("source.example", content)
+            profile = yaml.safe_load(content)
+            self.assertEqual(next(g["type"] for g in profile["proxy-groups"] if g["name"] == "日本节点"), typ)
+
+    def test_smart_failure_does_not_delete_the_only_working_smart_profile(self):
+        with self.assertRaises(RuntimeError):
+            self.exercise(smart=False)
+        self.assertIn("surge", dict(self.calls))
+        self.assertTrue(all("flclash-smart.yaml" not in payload for _, payload in self.calls))
+
+    def test_no_live_nodes_no_remote_writes(self):
+        with self.assertRaises(RuntimeError):
+            self.exercise(alive=False)
+        self.assertFalse(self.calls)
+
+    def test_no_known_country_no_remote_writes(self):
+        with self.assertRaises(RuntimeError):
+            self.exercise(known=False)
+        self.assertFalse(self.calls)

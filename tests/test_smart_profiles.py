@@ -1,4 +1,4 @@
-"""Offline regression checks for both Smart derivatives and publishing."""
+"""Offline regression checks for the shared Smart profile and publishing."""
 from pathlib import Path
 import sys
 import unittest
@@ -34,24 +34,16 @@ class SmartProfilesTests(unittest.TestCase):
                 result = yaml.safe_load(derive_smart_profile(source, variant))
                 groups = {g["name"]: g for g in result.pop("proxy-groups")}
                 self.assertEqual(result, {k:v for k,v in standard.items() if k != "proxy-groups"})
-                dual = variant == "flclash-smart"
                 fallback = []
                 for region, _ in REGIONS:
-                    inner = region.removesuffix("节点") + "Smart" if dual else region
+                    inner = region
                     fallback.append(inner)
                     self.assertEqual(groups[inner]["type"], "smart")
                     self.assertEqual(groups[inner]["proxies"], orig[region]["proxies"])
                     self.assertEqual(groups[inner]["icon"], orig[region]["icon"])
-                    self.assertEqual(groups[inner].get("hidden", False), dual)
+                    self.assertFalse(groups[inner].get("hidden", False))
                     self.assertIs(groups[inner]["uselightgbm"], False)
                     self.assertIs(groups[inner]["collectdata"], False)
-                    if dual:
-                        self.assertEqual(groups[region]["type"], "select")
-                        self.assertEqual(groups[region]["proxies"], [inner, *orig[region]["proxies"]])
-                        self.assertEqual(groups[region]["icon"], orig[region]["icon"])
-                        self.assertFalse(groups[region].get("hidden"))
-                        order = list(groups)
-                        self.assertEqual(order.index(inner), order.index(region)+1)
                 self.assertEqual(groups["特殊节点"], orig["特殊节点"])
                 self.assertNotIn("特殊自动", groups)
                 self.assertEqual(groups["特殊Smart"]["type"], "smart")
@@ -91,9 +83,12 @@ class SmartProfilesTests(unittest.TestCase):
                 derive_smart_profile(yaml.safe_dump(doc, allow_unicode=True), variant)
 
     def test_publish_independence(self):
+        self.assertEqual(SMART_OUTPUTS, (("clash-smart", "clash-smart.yaml"),))
+        with self.assertRaises(ValueError):
+            derive_smart_profile(base(NAMES), "flclash-smart")
         targets = [("convert_clash", "clash.yaml", "clash"), ("convert_v2ray", "v2ray.txt", "v2ray")]
         self.assertEqual(publication_groups(targets, {"clash.yaml":"base", "flclash-smart.yaml":"fl", "v2ray.txt":"v"}),
-                         [("clash", ["clash.yaml"]), ("flclash-smart", ["flclash-smart.yaml"]), ("v2ray", ["v2ray.txt"])])
+                         [("clash", ["clash.yaml"]), ("v2ray", ["v2ray.txt"])])
         self.assertEqual(publication_groups(targets, {"clash.yaml":"base", "clash-smart.yaml":"smart"}),
                          [("clash", ["clash.yaml"]), ("clash-smart", ["clash-smart.yaml"])])
         self.assertEqual(publication_groups(targets, {"clash-smart.yaml":"stale", "v2ray.txt":"v"}), [("v2ray", ["v2ray.txt"])])
@@ -102,7 +97,7 @@ class SmartProfilesTests(unittest.TestCase):
         wf = (ROOT / ".github/workflows/collect.yaml").read_text(encoding="utf-8")
         self.assertIn("subscribe/extensions", wf)
         self.assertIn("tests/test_smart_profiles.py", wf)
-        code = (ROOT / "subscribe/collect.py").read_text(encoding="utf-8")
+        code = (ROOT / "subscribe/extensions/profile_publish.py").read_text(encoding="utf-8")
         self.assertIn('if "clash.yaml" in records:', code)
         self.assertIn('derive_smart_profile(standard_clash, smart_target)', code)
         self.assertIn('failed_targets[smart_target]', code)
