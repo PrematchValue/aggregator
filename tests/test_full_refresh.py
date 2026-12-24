@@ -185,9 +185,11 @@ class ProcessIntegrationTests(unittest.TestCase):
             raise AssertionError(artifact)
         return True
 
-    def exercise(self, *, alive=True, smart=True, known=True):
+    def exercise(self, *, alive=True, smart=True, known=True, transport=False):
+        fields = ({"network": "ws", "ws-opts": {"path": "Abc?ed=2048"}, "sni": "edge.example,jp,jp"}
+                  if transport else {})
         old = source_files(OLD, LATE)
-        old["verified-nodes.json"] = {"content": snapshot_content([node("y.example"), node("z.example")])}
+        old["verified-nodes.json"] = {"content": snapshot_content([node("y.example"), node("z.example", **fields)])}
         old["flclash-smart.yaml"] = {"content": "legacy"}
         self.enterContext(patch.object(full, "gist_files", return_value=old))
         self.enterContext(patch.object(history, "_versions", return_value={history.ANCHORS[0]: "a" * 40}))
@@ -197,7 +199,7 @@ class ProcessIntegrationTests(unittest.TestCase):
         def fake_execute(task_conf):
             source = task_conf.nodes.subscribe_list()
             if source == [LOST]:
-                return [node("x.example", sub=LOST, liveness=False)]
+                return [node("x.example", sub=LOST, liveness=False, **fields)]
             if source == [OLD]:
                 return [node("y.example", sub=OLD, liveness=False)]
             return []
@@ -205,10 +207,14 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch("utils.multi_process_run", side_effect=lambda func, tasks: list(map(func, tasks))))
         self.enterContext(patch("utils.chmod"))
         self.enterContext(patch("pipeline.subprocess.Popen"))
+        self.enterContext(patch("extensions.full_refresh.core_filter", side_effect=lambda n, *a, **kw: n))
+        self.enterContext(patch("extensions.client_nodes.core_filter", side_effect=lambda n, *a, **kw: n))
         self.enterContext(patch("pipeline.time.sleep"))
         self.checked = set()
+        self.probes = {}
         def check(p, *args):
             self.checked.add(p["server"])
+            self.probes[p["server"]] = p
             return alive and p["server"] != "z.example"
         self.enterContext(patch("clash.check", side_effect=check))
         def locate(batch, num_threads):
@@ -249,6 +255,70 @@ class ProcessIntegrationTests(unittest.TestCase):
             self.exercise(smart=False)
         self.assertIn("surge", dict(self.calls))
         self.assertTrue(all("flclash-smart.yaml" not in payload for _, payload in self.calls))
+
+    def test_repaired_settings_used_for_live_probe_snapshot_and_final_clients(self):
+        old_converter = self.fake_converter
+
+        def converted(binname, artifact):
+            result = old_converter(binname, artifact)
+            if artifact == "convert_surge":
+                path = self.tmp / "subconverter/surge.conf"
+                path.write_text(path.read_text().replace(
+                    "password=test", "password=test, ws=true, ws-path=Abc?ed=2048, sni=edge.example,jp,jp"))
+            return result
+
+        self.fake_converter = converted
+        self.exercise(transport=True)
+        for server in ("x.example", "z.example"):
+            self.assertEqual(self.probes[server]["sni"], "edge.example")
+            self.assertEqual(self.probes[server]["ws-opts"]["path"], "/Abc?ed=2048")
+        groups = dict(self.calls)
+        saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"][0]
+        self.assertEqual(saved["sni"], "edge.example")
+        self.assertEqual(saved["ws-opts"]["path"], "/Abc?ed=2048")
+        for fmt in ("clash", "clash-smart"):
+            rendered = yaml.safe_load(groups[fmt][fmt + ".yaml"]["content"])
+            self.assertEqual(rendered["proxies"][0], saved)
+        for key in ("surge.conf", "surge-proxy.conf"):
+            text = groups["surge"][key]["content"]
+            self.assertIn("ws-path=/Abc?ed=2048", text)
+            self.assertNotIn(",jp", text)
+
+    def test_no_valid_surge_nodes_keeps_all_surge_files_unchanged(self):
+        old_converter = self.fake_converter
+
+        def converted(binname, artifact):
+            result = old_converter(binname, artifact)
+            if artifact == "convert_surge":
+                path = self.tmp / "subconverter/surge.conf"
+                path.write_text(path.read_text().replace("password=test", "password=test, sni=a.example,b.example"))
+            return result
+
+        self.fake_converter = converted
+        with self.assertRaises(RuntimeError):
+            self.exercise()
+        groups = dict(self.calls)
+        self.assertNotIn("surge", groups)
+        self.assertIn("clash-smart", groups)
+
+    def test_no_valid_clash_output_does_not_replace_either_yaml(self):
+        old_converter = self.fake_converter
+
+        def converted(binname, artifact):
+            result = old_converter(binname, artifact)
+            if artifact == "convert_clash":
+                path = self.tmp / "subconverter/clash.yaml"
+                doc = yaml.safe_load(path.read_text())
+                doc["proxies"][0]["sni"] = "a.example,b.example"
+                path.write_text(yaml.safe_dump(doc, allow_unicode=True))
+            return result
+
+        self.fake_converter = converted
+        with self.assertRaises(RuntimeError):
+            self.exercise()
+        groups = dict(self.calls)
+        self.assertTrue({"clash", "clash-smart"}.isdisjoint(groups))
+        self.assertIn("surge", groups)
 
     def test_no_live_nodes_no_remote_writes(self):
         with self.assertRaises(RuntimeError):

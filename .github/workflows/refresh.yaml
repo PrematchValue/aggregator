@@ -1,9 +1,9 @@
 name: Refresh
 on:
-  # Apply a new source registry on main without waiting for a scheduled cycle.
+  # Apply new sources or client node validation without waiting for the next cycle.
   push:
     branches: [main]
-    paths: ['subscribe/extensions/refresh.json']
+    paths: ['subscribe/extensions/refresh.json', 'subscribe/extensions/client_nodes.py']
   schedule:
     - cron: "17 */4 * * *"
   workflow_dispatch:

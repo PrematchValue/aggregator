@@ -11,6 +11,7 @@ import utils
 from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
 from crawl.helpers import naming_task
 from discovery import collect_airport, parse_records
+from extensions.client_nodes import core_filter, normalize_nodes
 from extensions.geo_labels import label_verified_nodes
 from extensions.node_dns import log_stage, mask_credentials
 from extensions.profile_publish import publish_profiles
@@ -111,11 +112,16 @@ class FullRefresh:
         self.shared = self.history.finish(productive)
         counts.update(self.history.stats)
         self.stats = counts
-        merged, recovered = merge_candidates(proxies, self.previous)
+        # Fresh and historical records must be tested with the exact same corrected settings.
+        fresh = normalize_nodes(proxies, counts)
+        previous = normalize_nodes(self.previous, counts)
+        merged, recovered = merge_candidates(fresh, previous)
         for node in merged:
             # Neither a channel nor an old snapshot may bypass the live check.
             node.pop("sub", None)
             node["liveness"] = True
+        if merged:
+            merged = core_filter(merged, counts, candidates=True)
         mask_credentials(merged)
         log_stage("历史合并与去重后", merged, logger.info)
         logger.info("节点复检：新获取=%d，历史候选=%d，额外找回=%d，合计=%d",

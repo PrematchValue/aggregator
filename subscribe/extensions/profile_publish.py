@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -13,6 +14,8 @@ import push
 import subconverter
 import utils
 from config.models import StorageItem
+from extensions.client_nodes import check_clash
+from extensions.surge_provider import check_surge
 from extensions.node_dns import log_stage
 from logger import logger
 
@@ -77,6 +80,17 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 from profile_layout import apply_profile_layout
                 with open(filepath, encoding="utf-8") as rendered:
                     profile = rendered.read()
+                # Validate each platform independently before constructing groups or DNS references.
+                stats = Counter()
+                check = check_surge if target_name == "surge" else check_clash
+                profile = check(profile, stats)
+                audit = (f"{target_name} 节点格式检查：字段修正={stats['字段修正']}，"
+                         f"字段异常剔除={stats['字段异常剔除']}，内核解析剔除={stats['内核解析剔除']}，"
+                         f"保留={stats['保留']}")
+                logger.info(audit)
+                if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary_path, "a", encoding="utf-8") as summary:
+                        summary.write(f"\n- {audit}\n")
                 updated = apply_profile_layout(profile, target_name)
                 if target_name == 'clash':
                     document = yaml.safe_load(updated)

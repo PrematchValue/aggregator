@@ -19,6 +19,101 @@ SECTION_RE = re.compile(r"^\[([^\]]+)\]$")
 POLICY_RE = re.compile(r"^([^=\r\n]+?)\s*=\s*([a-zA-Z][a-zA-Z0-9-]*)\s*,\s*(\S.*)$")
 
 
+def _fields(text: str) -> list[str]:
+    """Split Surge's commas only outside double-quoted option values."""
+    fields = []
+    quoted = escaped = False
+    start = 0
+    for i, ch in enumerate(text):
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quoted:
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            fields.append(text[start:i].strip())
+            start = i + 1
+    if quoted:
+        raise ValueError("unclosed quote")
+    fields.append(text[start:].strip())
+    return fields
+
+
+def _policy(protocol: str, params: str) -> str:
+    from extensions.client_nodes import server_name, ws_path
+
+    fields = _fields(params)
+    if len(fields) < 2 or not fields[0] or re.search(r'[,\s\x00-\x1f\x7f]', fields[0]):
+        raise ValueError("server")
+    if not re.fullmatch("[0-9]{1,5}", fields[1]) or not 1 <= int(fields[1]) <= 65535:
+        raise ValueError("port")
+    # Legacy HTTP/SOCKS have optional positional username and password.
+    positional = protocol in {"http", "https", "socks5", "socks5-tls"}
+    seen = set()
+    changed = False
+    i = 2
+    while i < len(fields):
+        field = fields[i]
+        key, sep, raw = field.partition("=")
+        key, raw = key.strip().lower(), raw.strip()
+        if not sep and positional and i < 4:
+            i += 1
+            continue
+        positional = False
+        if not sep or not re.fullmatch("[a-z][a-z0-9_-]*", key) or key in seen:
+            raise ValueError("orphan or duplicate option")
+        seen.add(key)
+        if key in ("sni", "ws-path"):
+            quoted = len(raw) >= 2 and raw.startswith('"') and raw.endswith('"')
+            value = raw[1:-1] if quoted else raw
+            if key == "sni":
+                # Only recognize known trailing region labels, and only immediately after SNI.
+                while i + 1 < len(fields) and "=" not in fields[i + 1]:
+                    value += "," + fields.pop(i + 1)
+                safe = server_name(value)
+            else:
+                safe = ws_path(value)
+            if safe != value:
+                fields[i] = key + "=" + ('"' + safe + '"' if quoted else safe)
+                changed = True
+        i += 1
+    return ", ".join(fields) if changed else params
+
+
+def check_surge(profile, stats):
+    """Isolate invalid proxies before building policy groups and the policy-path file."""
+    inside, sections, kept = False, 0, 0
+    output = []
+    for original in profile.splitlines(keepends=True):
+        line = original.strip()
+        heading = SECTION_RE.fullmatch(line)
+        if heading:
+            inside = heading[1].strip().lower() == "proxy"
+            sections += int(inside)
+        elif inside and line and not line.startswith(("#", ";", "//")):
+            if re.fullmatch(r"[^=]+\s*=\s*(?:direct|reject|reject-tinygif)", line, re.I):
+                output.append(original)
+                continue
+            m = POLICY_RE.fullmatch(line)
+            try:
+                if not m or m[2].lower() not in PROXY_TYPES:
+                    raise ValueError("policy")
+                params = _policy(m[2].lower(), m[3])
+            except ValueError:
+                stats["字段异常剔除"] += 1
+                continue
+            if params != m[3]:
+                original = line[:m.start(3)] + params + "\n"
+                stats["字段修正"] += 1
+            kept += 1
+        output.append(original)
+    if sections != 1 or not kept:
+        raise ValueError("没有可发布的 Surge 代理")
+    stats["保留"] = kept
+    return "".join(output)
+
+
 def proxy_lines_only(profile: str) -> str:
     """Return a bare policy list that Surge can import via policy-path.
 

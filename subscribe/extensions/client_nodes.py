@@ -1,0 +1,163 @@
+"""Normalize transport fields before live tests, then check converted nodes before grouping."""
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import yaml
+
+from extensions.node_dns import _replace_root_block, clean_nodes
+
+_BAD = re.compile(r"[\s\x00-\x1f\x7f]")
+_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+_INDEX = re.compile(r"\bproxy ([0-9]{1,6}):", re.I)
+
+
+def server_name(value: str) -> str:
+    """Accept a hostname/IP, repairing only a known repeated country suffix."""
+    if not isinstance(value, str) or _BAD.search(value):
+        raise ValueError("sni")
+    # Some source feeds re-encode the same delimiter (%2C, %252C, ...).
+    # Decode only that delimiter here, never a URL, password or WS query.
+    host, *tail = re.split(r",|%(?:25)*2[cC]", value)
+    if tail:
+        from location import ISO_TO_CHINESE
+        # Be conservative: ambiguous lists of domains or options are not salvageable.
+        if (not re.fullmatch("[a-zA-Z]{2}", tail[0]) or tail[0].upper() not in ISO_TO_CHINESE
+                or any(s.lower() != tail[0].lower() for s in tail)
+                or ("." not in host.rstrip(".") and host != "off" and ":" not in host)):
+            raise ValueError("sni")
+    if "%" in host:
+        raise ValueError("sni")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return host
+    domain = host.removesuffix(".").encode("idna").decode("ascii")
+    if not domain or len(domain) > 253 or not all(_LABEL.fullmatch(v) for v in domain.split(".")):
+        raise ValueError("sni")
+    return host
+
+
+def ws_path(value: str) -> str:
+    """Only add a missing leading slash. Preserve path case, query and escaping."""
+    if (not isinstance(value, str) or _BAD.search(value) or "\\" in value or '"' in value
+            or re.match(r"^[a-zA-Z][\w+.-]*://", value)):
+        raise ValueError("ws-path")
+    return value if value.startswith("/") else "/" + value
+
+
+def normalize_nodes(entries, stats: Counter) -> list[dict]:
+    """Copy changed fields without touching the subscription, credentials or DNS metadata."""
+    valid = []
+    for entry in entries:
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError("node")
+            node = dict(entry)
+            if not isinstance(node.get("server"), str) or not node["server"] or re.search(
+                    r"[,\s\x00-\x1f\x7f]", node["server"]):
+                raise ValueError("server")
+            port = str(node.get("port", ""))
+            if not re.fullmatch("[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+                raise ValueError("port")
+            for key in ("sni", "servername"):
+                if key in node and node[key] != "":
+                    node[key] = server_name(node[key])
+            if "ws-opts" in node:
+                opts = node["ws-opts"]
+                if not isinstance(opts, dict):
+                    raise ValueError("ws-opts")
+                if "path" in opts:
+                    node["ws-opts"] = {**opts, "path": ws_path(opts["path"])}
+            if "ws-path" in node:
+                node["ws-path"] = ws_path(node["ws-path"])
+            if node.get("network") in ("ws", "httpupgrade") and "path" in node:
+                node["path"] = ws_path(node["path"])
+        except (TypeError, ValueError, KeyError):
+            stats["字段异常剔除"] += 1
+            continue
+        if node != entry:
+            stats["字段修正"] += 1
+        valid.append(node)
+    return valid
+
+
+def _core_test(batch, binary: Path, folder: Path) -> int | None:
+    """Return only a zero-based parsing error index. Never log core output or secrets."""
+    from outbound import QuotedStr, quoted_scalar
+
+    class Dumper(yaml.SafeDumper):
+        pass
+    Dumper.add_representer(QuotedStr, quoted_scalar)
+    path = folder / "check.yaml"
+    with path.open("w", encoding="utf-8") as handle:
+        yaml.dump({"proxies": clean_nodes(batch), "rules": ["MATCH,DIRECT"]},
+                  handle, Dumper=Dumper, allow_unicode=True, sort_keys=False)
+    try:
+        result = subprocess.run([str(binary), "-t", "-d", str(folder), "-f", str(path)],
+                                cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=30, env={"PATH": os.defpath, "HOME": str(folder)})
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Mihomo 配置检查未完成") from None
+    if result.returncode == 0:
+        return None
+    match = _INDEX.search(result.stdout.decode("utf-8", errors="replace"))
+    if not match or int(match[1]) >= len(batch):
+        raise RuntimeError("Mihomo 未返回可定位的节点错误，停止本次发布")
+    return int(match[1])
+
+
+def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:
+    """Test the actual proxy definitions, independent of rules and Smart groups."""
+    from executable import which_bin
+
+    binary = Path(__file__).resolve().parents[2] / "clash" / which_bin()[0]
+    kept = list(nodes)
+    # During discovery, names can still collide. Production names are assigned after GEO.
+    probes = ([dict(n, name=f"probe-{i}") for i, n in enumerate(kept)] if candidates else list(kept))
+    with tempfile.TemporaryDirectory(prefix="proxy-check-") as tmp:
+        folder = Path(tmp)
+        if not os.access(binary, os.X_OK):
+            binary = Path(shutil.copyfile(binary, folder / binary.name))
+            binary.chmod(0o700)
+        while probes:
+            index = _core_test(probes, binary, folder)
+            if index is None:
+                return kept
+            # Confirm the specific node fails alone before removing it and checking the remainder.
+            if _core_test([probes[index]], binary, folder) != 0:
+                raise RuntimeError("无法单独复现节点错误，停止本次发布")
+            del probes[index], kept[index]
+            stats["内核解析剔除"] += 1
+    raise ValueError("无节点通过 Mihomo 配置检查")
+
+
+def check_clash(profile: str, stats: Counter) -> str:
+    """Prune before policy generation. Smart inherits this exact same checked proxy block."""
+    doc = yaml.safe_load(profile)
+    if not isinstance(doc, dict) or ("proxies" in doc) == ("Proxy" in doc):
+        raise ValueError("Clash 节点列表无效")
+    key = "proxies" if "proxies" in doc else "Proxy"
+    original = doc[key]
+    if not isinstance(original, list) or not original:
+        raise ValueError("Clash 节点列表为空")
+    nodes = normalize_nodes(original, stats)
+    if not nodes:
+        raise ValueError("没有可用的 Clash 节点")
+    kept = core_filter(nodes, stats)
+    stats["保留"] = len(kept)
+    if kept == original:
+        return profile
+    result = _replace_root_block(profile, key, kept)
+    if yaml.safe_load(result) != {**doc, key: kept}:
+        raise ValueError("清理节点时其他配置发生变化")
+    return result
