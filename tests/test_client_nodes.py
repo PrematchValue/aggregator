@@ -1,4 +1,5 @@
 """Regression cases for malformed source nodes and converted Surge/Mihomo input."""
+from base64 import b64encode
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
@@ -90,6 +91,65 @@ class InputTests(unittest.TestCase):
 
 
 class SurgeTests(unittest.TestCase):
+    def test_ss2022_chacha_isolated_before_groups_and_policy_path(self):
+        key = b64encode(bytes(range(32))).decode()
+        bad = ("🇩🇪 德国 023 = ss, bad.example, 443, encrypt-method=2022-blake3-chacha20-poly1305, "
+               f"password={key}, udp-relay=true")
+        good = ('🇯🇵 日本 001 = ss, ok.example, 443, password="p,a==", '
+                'encrypt-method=chacha20-ietf-poly1305, udp-relay=true')
+        stats = Counter()
+        filtered = check_surge(surge(bad, good), stats)
+        self.assertEqual(filtered, surge(good))
+        self.assertEqual(stats, {"字段异常剔除": 1, "SS 加密方式异常": 1, "保留": 1})
+        full = apply_profile_layout(filtered, "surge")
+        self.assertNotIn("德国 023", full)
+        self.assertNotIn("特殊节点 =", full)
+        self.assertEqual(proxy_lines_only(full), good + "\n")
+        self.assertEqual(proxy_lines_only(bad + "\n" + good), good + "\n")
+        with self.assertRaises(ValueError):
+            check_surge(surge(bad), Counter())
+        with self.assertRaises(ValueError):
+            proxy_lines_only(bad)
+
+    def test_ss2022_aes_single_and_identity_keys_survive_unchanged(self):
+        for bits in (128, 256):
+            key = b64encode(bytes(range(bits // 8))).decode()
+            user = b64encode(bytes(reversed(range(bits // 8)))).decode()
+            for password in (key, f'"{key}:{user}"'):
+                line = (f"test = ss, edge.example, 443, password={password}, "
+                        f"encrypt-method=2022-blake3-aes-{bits}-gcm")
+                with self.subTest(bits=bits, pair=":" in password):
+                    self.assertEqual(check_surge(surge(line), Counter()), surge(line))
+                    self.assertEqual(proxy_lines_only(line), line + "\n")
+
+    def test_ss_missing_unknown_duplicate_methods_and_malformed_keys(self):
+        key = b64encode(bytes(16)).decode()
+        aes = "encrypt-method=2022-blake3-aes-128-gcm, password="
+        bad = ("password=x", "encrypt-method=, password=x", "encrypt-method=unknown, password=x",
+               "encrypt-method=aes-128-ccm, password=x", "encrypt-method=aes-128-gcm",
+               'encrypt-method=aes-256-gcm, password=""',
+               "encrypt-method=aes-256-gcm, ENCRYPT-METHOD=none, password=x",
+               aes + "not-base64!", aes + key + ":", aes + f"{key}:{key}:{key}",
+               aes + key + ":" + b64encode(bytes(32)).decode(),
+               f"encrypt-method=2022-blake3-aes-256-gcm, password={key}")
+        good = "ok = ss, edge.example, 443, encrypt-method=xchacha20-ietf-poly1305, password=test"
+        stats = Counter()
+        rendered = check_surge(surge(good, *(f"n{i} = ss, e, 443, {s}" for i, s in enumerate(bad))), stats)
+        self.assertEqual(rendered, surge(good))
+        self.assertEqual(stats["字段异常剔除"], len(bad))
+        self.assertEqual(stats["SS 加密方式异常"], 4)
+
+    def test_ss_canonical_spelling_only_no_fallback_or_credential_edits(self):
+        text = surge('A = ss, h, 443, encrypt-method="AES-128-GCM", password="A,bc=="',
+                     'B = ss, h, 443, encrypt-method=none',
+                     'C = ss, h, 443, encrypt-method=aes-256-cfb, password=AbC==',
+                     'D = trojan, h, 443, password="encrypt-method=unknown,ss"')
+        stats = Counter()
+        result = check_surge(text, stats)
+        self.assertEqual(result, text.replace('"AES-128-GCM"', "aes-128-gcm"))
+        self.assertEqual(check_surge(result, Counter()), result)
+        self.assertEqual(stats["字段修正"], 1)
+
     def test_two_ios_reports_and_provider_use_the_same_repaired_lines(self):
         first = "🇯🇵 日本 012 = vmess, edge.example, 8880, username=fixture, tls=false, ws=true, ws-path=abc-vm, udp-relay=true"
         second = "🇯🇵 日本 002 = hysteria2, edge.example, 8443, password=fixture, sni=example.com,jp,jp, udp-relay=true"
@@ -136,6 +196,16 @@ class SurgeTests(unittest.TestCase):
 
 
 class MihomoTests(unittest.TestCase):
+    def test_surge_ss_method_filter_is_not_shared_by_clash_or_smart(self):
+        node = proxy(type="ss", cipher="2022-blake3-chacha20-poly1305",
+                     password=b64encode(bytes(range(32))).decode())
+        self.assertEqual(client.normalize_nodes([node], Counter()), [node])
+        with patch.object(client, "core_filter", side_effect=lambda n, s: n):
+            source = client.check_clash(clash(node), Counter())
+        standard = apply_profile_layout(source, "clash")
+        for profile in (standard, derive_smart_profile(standard, "clash-smart")):
+            self.assertIn(node, yaml.safe_load(profile)["proxies"])
+
     def test_checked_nodes_are_shared_by_regular_and_smart(self):
         good = proxy(network="ws", **{"ws-opts": {"path": "stream"}})
         broken = proxy(name="🇺🇸 美国 001", sni="x.example,foo.example")

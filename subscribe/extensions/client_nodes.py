@@ -55,6 +55,37 @@ def ws_path(value: str) -> str:
     return value if value.startswith("/") else "/" + value
 
 
+# Only for converted Surge policies. The shared node pool also serves Mihomo,
+# whose set of supported methods is different.
+# https://manual.nssurge.com/policies/shadowsocks.html
+_SURGE_SS_METHODS = frozenset({
+    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+    "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+    "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+    "rc4", "rc4-md5", "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+    "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "salsa20", "chacha20", "chacha20-ietf",
+    "none",
+})
+
+
+class SurgeSSMethodError(ValueError):
+    """Missing or unsupported encrypt-method in a Surge SS declaration."""
+
+
+def validate_surge_ss(method: str, password: str) -> None:
+    """Check the converted fields without substituting a cipher or changing credentials."""
+    if method not in _SURGE_SS_METHODS:
+        raise SurgeSSMethodError("encrypt-method")
+    if method != "none" and not password:
+        raise ValueError("missing SS password")
+    if method.startswith("2022-"):
+        from outbound.shadowsocks import verify_ss_2022_password
+        # Surge accepts one key, or a serverKey:userKey pair.
+        if (password.count(":") > 1 or password != password.strip()
+                or not verify_ss_2022_password(method, password)):
+            raise ValueError("invalid SS 2022 key format")
+
+
 def normalize_nodes(entries, stats: Counter) -> list[dict]:
     """Copy changed fields without touching the subscription, credentials or DNS metadata."""
     valid = []

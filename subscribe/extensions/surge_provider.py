@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from extensions.client_nodes import SurgeSSMethodError, server_name, validate_surge_ss, ws_path
+
 # The supported outbound families for Surge policy-path, aligned to the
 # aggregator's Surge artifact validation. Unsupported protocols are omitted.
 PROXY_TYPES = frozenset({
@@ -41,8 +43,6 @@ def _fields(text: str) -> list[str]:
 
 
 def _policy(protocol: str, params: str) -> str:
-    from extensions.client_nodes import server_name, ws_path
-
     fields = _fields(params)
     if len(fields) < 2 or not fields[0] or re.search(r'[,\s\x00-\x1f\x7f]', fields[0]):
         raise ValueError("server")
@@ -50,7 +50,7 @@ def _policy(protocol: str, params: str) -> str:
         raise ValueError("port")
     # Legacy HTTP/SOCKS have optional positional username and password.
     positional = protocol in {"http", "https", "socks5", "socks5-tls"}
-    seen = set()
+    options = {}
     changed = False
     i = 2
     while i < len(fields):
@@ -61,12 +61,17 @@ def _policy(protocol: str, params: str) -> str:
             i += 1
             continue
         positional = False
-        if not sep or not re.fullmatch("[a-z][a-z0-9_-]*", key) or key in seen:
+        if not sep or not re.fullmatch("[a-z][a-z0-9_-]*", key) or key in options:
             raise ValueError("orphan or duplicate option")
-        seen.add(key)
+        quoted = len(raw) >= 2 and raw.startswith('"') and raw.endswith('"')
+        value = raw[1:-1] if quoted else raw
+        if protocol == "ss" and key == "encrypt-method":
+            value = value.lower()
+            if raw != value:
+                fields[i] = key + "=" + value
+                changed = True
+        options[key] = value
         if key in ("sni", "ws-path"):
-            quoted = len(raw) >= 2 and raw.startswith('"') and raw.endswith('"')
-            value = raw[1:-1] if quoted else raw
             if key == "sni":
                 # Only recognize known trailing region labels, and only immediately after SNI.
                 while i + 1 < len(fields) and "=" not in fields[i + 1]:
@@ -78,6 +83,8 @@ def _policy(protocol: str, params: str) -> str:
                 fields[i] = key + "=" + ('"' + safe + '"' if quoted else safe)
                 changed = True
         i += 1
+    if protocol == "ss":
+        validate_surge_ss(options.get("encrypt-method", ""), options.get("password", ""))
     return ", ".join(fields) if changed else params
 
 
@@ -100,8 +107,10 @@ def check_surge(profile, stats):
                 if not m or m[2].lower() not in PROXY_TYPES:
                     raise ValueError("policy")
                 params = _policy(m[2].lower(), m[3])
-            except ValueError:
+            except ValueError as exc:
                 stats["字段异常剔除"] += 1
+                if isinstance(exc, SurgeSSMethodError):
+                    stats["SS 加密方式异常"] += 1
                 continue
             if params != m[3]:
                 original = line[:m.start(3)] + params + "\n"
@@ -147,6 +156,12 @@ def proxy_lines_only(profile: str) -> str:
         # excluded by the outbound family allowlist, not by their display name.
         if protocol not in PROXY_TYPES or not name:
             continue
+        # Bare policy lists may reach this helper without passing through check_surge.
+        if protocol == "ss":
+            try:
+                parameters = _policy(protocol, parameters)
+            except ValueError:
+                continue
         key = name.casefold()
         if key in names:
             raise ValueError("duplicate Surge proxy name")

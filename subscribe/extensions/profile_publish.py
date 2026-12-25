@@ -87,6 +87,8 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 audit = (f"{target_name} 节点格式检查：字段修正={stats['字段修正']}，"
                          f"字段异常剔除={stats['字段异常剔除']}，内核解析剔除={stats['内核解析剔除']}，"
                          f"保留={stats['保留']}")
+                if target_name == "surge":
+                    audit += f"（剔除项中 SS 加密方式异常={stats['SS 加密方式异常']}）"
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as summary:

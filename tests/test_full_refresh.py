@@ -284,6 +284,33 @@ class ProcessIntegrationTests(unittest.TestCase):
             self.assertIn("ws-path=/Abc?ed=2048", text)
             self.assertNotIn(",jp", text)
 
+    def test_surge_ss_method_filter_precedes_both_gist_outputs(self):
+        old_converter = self.fake_converter
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+
+        def converted(binname, artifact):
+            result = old_converter(binname, artifact)
+            if artifact == "convert_surge":
+                path = self.tmp / "subconverter/surge.conf"
+                extra = ("🇩🇪 德国 023 = ss, bad.example, 443, encrypt-method=2022-blake3-chacha20-poly1305, "
+                         "password=fixture-rejected, udp-relay=true\n"
+                         "🇺🇸 美国 001 = ss, ok.example, 443, encrypt-method=aes-256-gcm, password=fixture-ok\n")
+                path.write_text(path.read_text().replace("[Rule]", extra + "[Rule]"))
+            return result
+
+        self.fake_converter = converted
+        self.exercise()
+        group = dict(self.calls)["surge"]
+        for key in ("surge.conf", "surge-proxy.conf"):
+            text = group[key]["content"]
+            self.assertIn("日本 001", text)
+            self.assertIn("美国 001", text)
+            self.assertNotIn("德国 023", text)
+            self.assertNotIn("bad.example", text)
+        self.assertIn("SS 加密方式异常=1", summary.read_text())
+        self.assertNotIn("fixture-rejected", summary.read_text())
+
     def test_no_valid_surge_nodes_keeps_all_surge_files_unchanged(self):
         old_converter = self.fake_converter
 

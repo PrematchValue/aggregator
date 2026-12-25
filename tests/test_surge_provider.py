@@ -40,8 +40,9 @@ class SurgePolicyPathTests(unittest.TestCase):
                 proxy_lines_only(source)
 
     def test_duplicate_names_rejected(self):
-        with self.assertRaises(ValueError):
-            proxy_lines_only('HK = ss, a, 80\nhk = ss, b, 80')
+        with self.assertRaisesRegex(ValueError, "duplicate Surge proxy name"):
+            proxy_lines_only('HK = ss, a, 80, encrypt-method=aes-128-gcm, password=test\n'
+                             'hk = ss, b, 80, encrypt-method=aes-128-gcm, password=test')
 
     def test_source_has_both_gist_artifacts(self):
         source = (ROOT / 'subscribe/extensions/profile_publish.py').read_text(encoding='utf-8')
