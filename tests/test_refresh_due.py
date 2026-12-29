@@ -23,6 +23,11 @@ class RefreshDueTests(unittest.TestCase):
     def test_primary_skips_recent_success(self):
         self.assertFalse(should_start("schedule", [run(1, 30)], 2, NOW)[0])
 
+    def test_green_guard_with_no_actual_run_cannot_block_primary(self):
+        recent = [run(1, 30)]
+        self.assertTrue(should_start("schedule", recent, 2, NOW, lambda _: "skipped")[0])
+        self.assertFalse(should_start("schedule", recent, 2, NOW, lambda _: "success")[0])
+
     def test_old_success_does_not_block_primary(self):
         self.assertTrue(should_start("schedule", [run(1, 121)], 2, NOW)[0])
 

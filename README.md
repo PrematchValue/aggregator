@@ -1,4 +1,6 @@
-# Aggregator - 免费代理池构建工具
+# Aggregator 融合版
+
+本分支由 [Refresh](.github/workflows/refresh.yaml) 统一采集、复测和发布。查看[运行和维护说明](FUSION.md)了解增量来源、国内探针、质量评分、订阅文件和任务时间。下方保留原项目的通用用法。
 
 [![GitHub stars](https://img.shields.io/github/stars/wzdnzd/aggregator.svg)](https://github.com/wzdnzd/aggregator/stargazers)
 [![GitHub forks](https://img.shields.io/github/forks/wzdnzd/aggregator.svg)](https://github.com/wzdnzd/aggregator/network)

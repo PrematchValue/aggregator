@@ -1,4 +1,9 @@
 {
+  "community": {
+    "FreeNodes": 512,
+    "AutoMerge": 320,
+    "china_probe": true
+  },
   "sites": [
     {
       "name": "haiwanai",

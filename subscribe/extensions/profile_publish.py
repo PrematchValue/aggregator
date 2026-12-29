@@ -25,8 +25,8 @@ DATA_BASE = os.path.join(PATH, "data")
 
 def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access_token, *,
                      shared=None, geo_rename=True, list_only_profile=False,
-                     ignore_default_filters=False, retire_legacy=False, require_primary=False,
-                     recheck_rendered=False, recovered_names=frozenset(), cn_routes=None):
+                     ignore_default_filters=False, require_primary=False,
+                     recheck_rendered=False, recovered_names=frozenset(), cn_routes=None, arrivals=None):
     """Keep one conversion path for the full workflow and upstream CLI."""
     from extensions.node_dns import clean_nodes, mappings
     if any(n.get("_relay_only") or n.get("dialer-proxy") for n in nodes):
@@ -51,8 +51,7 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
         f.seek(0)
         source_nodes = yaml.safe_load(f)["proxies"]
 
-    if os.path.exists(generate_conf) and os.path.isfile(generate_conf):
-        os.remove(generate_conf)
+    subconverter.clear_conf(generate_conf)
 
     targets, records = [], {}
     for target in formats:
@@ -91,11 +90,12 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 if target_name == "surge":
                     profile = check_surge(profile, stats, source_nodes=source_nodes, recovered_names=recovered_names,
                                           cn_names=set(cn_routes or ()),
+                                          arrivals=arrivals,
                                           dedicated_names={name for name, route in (cn_routes or {}).items()
                                                            if route.relay.node.get("_relay_only")})
                 else:
                     profile = check_clash(profile, stats, verified=source_nodes if recheck_rendered else None,
-                                          recovered_names=recovered_names, cn_routes=cn_routes)
+                                          recovered_names=recovered_names, cn_routes=cn_routes, arrivals=arrivals)
                 audit = (f"{target_name} 节点格式检查：字段修正={stats['字段修正']}，"
                          f"字段异常剔除={stats['字段异常剔除']}，内核解析剔除={stats['内核解析剔除']}，"
                          f"保留={stats['保留']}")
@@ -107,6 +107,7 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 if recheck_rendered:
                     audit += (f"，其中补测收录={stats['补测收录']}，大陆出口另增={stats['大陆收录']}，"
                               f"其中专用源收录={stats['专用源收录']}")
+                    audit += f"，FreeNodes 新增收录={stats['FreeNodes']}，AutoMerge 新增收录={stats['AutoMerge']}"
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as summary:
@@ -161,6 +162,8 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
             records.pop(t[1], None)
             logger.error(f"{target_name} 处理失败，保留该平台旧订阅：{failed_targets[target_name]}")
             continue
+
+    subconverter.clear_conf(generate_conf)
 
     # Output-only Smart derivatives: reuse the fully rendered standard Clash.
     # Each derivative has its own failure boundary and Gist publication group.
@@ -233,9 +236,6 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     files[filename] = {"content": content, "filename": filename}
                 # Publish shared node history once, with the first successful
                 # target. If that PATCH fails, retry with the next target.
-                # Retire only the obsolete generated file, atomically with its replacement.
-                if retire_legacy and target_name == "clash-smart":
-                    files["flclash-smart.yaml"] = None
                 files.update(shared)
                 item = StorageItem(gist_id=gist_id, filename=filenames[0])
                 success = push_client.push_to(

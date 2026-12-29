@@ -190,7 +190,8 @@ def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:
     raise ValueError("无节点通过 Mihomo 配置检查")
 
 
-def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset(), cn_routes=None) -> str:
+def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset(),
+                cn_routes=None, arrivals=None) -> str:
     """Prune before policy generation. Smart inherits this exact same checked proxy block."""
     doc = yaml.safe_load(profile)
     if not isinstance(doc, dict) or ("proxies" in doc) == ("Proxy" in doc):
@@ -209,6 +210,8 @@ def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=
         if stats["原参数恢复"]:
             kept = core_filter(kept, stats)
     stats["保留"] = len(kept)
+    if arrivals:
+        stats.update(arrivals[n["name"]] for n in kept if n.get("name") in arrivals)
     if kept == original:
         return profile
     result = _replace_root_block(profile, key, kept)

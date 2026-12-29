@@ -156,6 +156,7 @@ def check(
             # prevents liveness check from being terminated due to a long period of time with no output
             logger.info(f"start liveness check, proxy: {proxy.get('name', '')}")
 
+        first_delay = None
         for target in targets:
             target = urllib.parse.quote(target)
             url = f"{base_url}{target}"
@@ -168,7 +169,12 @@ def check(
             if data.get("delay", -1) <= 0 or data.get("delay", -1) > delay:
                 alive = False
                 break
+            if first_delay is None:
+                first_delay = data["delay"]
 
+        # Full Refresh consumes only the same primary target across runs.
+        if alive and os.getenv("AGGREGATOR_CAPTURE_DELAY") == "1":
+            proxy["delay"] = first_delay
         return alive
     except Exception as e:
         logger.debug(f"check failed, proxy: {proxy.get('name')}, message: {str(e)}")

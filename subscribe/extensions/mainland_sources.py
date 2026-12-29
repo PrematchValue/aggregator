@@ -6,6 +6,7 @@ import json
 import random
 import re
 import time
+import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
@@ -28,20 +29,26 @@ _ADDRESS = re.compile(r"([0-9.]{7,15}):([0-9]{1,5})")
 
 
 def _download(path, fmt):
-    """No redirects, ambient tokens, nested downloads or untrusted URL selection."""
     limit = 4 * 1024 * 1024 if fmt == "json" else 512 * 1024
-    conn = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=8)
-    try:
-        conn.request("GET", "/" + path, headers={"User-Agent": "Aggregator/Refresh"})
-        with conn.getresponse() as response:
-            if response.status != 200:
-                raise ValueError("feed unavailable")
-            data = response.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("feed too large")
-            return data.decode("utf-8-sig")
-    finally:
-        conn.close()
+    return download_public(path, limit)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def download_public(path, limit):
+    """Respect the runner's HTTPS proxy without forwarding tokens or following redirects."""
+    request = urllib.request.Request("https://raw.githubusercontent.com/" + path,
+                                     headers={"User-Agent": "Aggregator/Refresh"})
+    with urllib.request.build_opener(_NoRedirect()).open(request, timeout=12) as response:
+        if response.status != 200:
+            raise ValueError("feed unavailable")
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("feed too large")
+        return data.decode("utf-8-sig")
 
 
 def _rows(body, fmt):

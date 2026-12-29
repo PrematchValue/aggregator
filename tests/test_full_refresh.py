@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -128,6 +129,7 @@ class ProcessIntegrationTests(unittest.TestCase):
                                        special_protocols=True, timeout=5000, url="https://example.org/")
         self.calls = []
         self.cn_fetch = self.enterContext(patch.object(full.mainland_sources, "_download", return_value=""))
+        self.public_fetch = self.enterContext(patch.object(full.community, "download_public", return_value=""))
         self.discover_real = mainland.discover
         self.cn_discover = self.enterContext(patch("extensions.mainland.discover", return_value=[]))
 
@@ -195,7 +197,6 @@ class ProcessIntegrationTests(unittest.TestCase):
                   if transport else {})
         old = source_files(OLD, LATE)
         old["verified-nodes.json"] = {"content": snapshot_content([node("y.example"), node("z.example", **fields)])}
-        old["flclash-smart.yaml"] = {"content": "legacy"}
         self.enterContext(patch.object(full, "gist_files", return_value=old))
         self.enterContext(patch.object(history, "_versions", return_value={history.ANCHORS[0]: "a" * 40}))
         self.enterContext(patch.object(history, "gist_files", return_value=source_files(LOST)))
@@ -234,6 +235,8 @@ class ProcessIntegrationTests(unittest.TestCase):
         def locate(batch, num_threads):
             selected = [dict(n, name="🇯🇵 日本 001") for n in batch if n["server"] == "x.example" and known]
             selected += [dict(n, name="🇺🇸 美国 001") for n in batch if n["server"] == "z.example" and known]
+            selected += [dict(n, name="🇹🇼 台湾 001") for n in batch if n["server"] == "free.example" and known]
+            selected += [dict(n, name="🇭🇰 香港 001") for n in batch if n["server"] == "auto.example" and known]
             if sample and selected:
                 selected = [dict(sample, name=selected[0]["name"])]
             return selected, {"checked": len(batch), "unknown": len(batch) - len(selected)}
@@ -247,7 +250,7 @@ class ProcessIntegrationTests(unittest.TestCase):
             self.enterContext(patch("extensions.smart_profiles.derive_smart_profile", side_effect=ValueError))
         process.aggregate(self.args)
 
-    def test_full_pipeline_merge_check_geolocate_and_atomic_retirement(self):
+    def test_full_pipeline_merge_check_geolocate_and_only_official_smart(self):
         self.exercise()
         self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
         self.after_conversion.assert_called_once()
@@ -255,8 +258,7 @@ class ProcessIntegrationTests(unittest.TestCase):
         groups = dict(self.calls)
         self.assertEqual(set(groups), {"clash", "clash-smart", "singbox", "surge"})
         self.assertEqual(set(groups["surge"]), {"surge.conf", "surge-proxy.conf", "surge-node-dns.sgmodule"})
-        self.assertEqual(set(groups["clash-smart"]), {"flclash-smart.yaml", "clash-smart.yaml"})
-        self.assertIsNone(groups["clash-smart"]["flclash-smart.yaml"])
+        self.assertEqual(set(groups["clash-smart"]), {"clash-smart.yaml"})
         state = history.SubscriptionHistory.load(groups["clash"], 6)
         self.assertEqual(state.current, {OLD, LATE, LOST})
         self.assertEqual(len(state.failures), 1)
@@ -268,6 +270,37 @@ class ProcessIntegrationTests(unittest.TestCase):
             self.assertNotIn("source.example", content)
             profile = yaml.safe_load(content)
             self.assertEqual(next(g["type"] for g in profile["proxy-groups"] if g["name"] == "日本节点"), typ)
+
+    def test_community_candidates_appear_only_after_normal_checks_and_are_counted_by_client(self):
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+        auto, other = full.community.FEEDS["AutoMerge"]
+        free = full.community.FEEDS["FreeNodes"][0]
+        entries = {host + ".example:443": {"ok": host == "auto", "ts": int(time.time())}
+                   for host in ("auto", "free", "z")}
+        files = {auto: yaml.safe_dump({"proxies": [node("auto.example")]}),
+                 other: yaml.safe_dump({"proxies": [node("auto.example"), node("x.example")]}),
+                 free: yaml.safe_dump({"proxies": [node("free.example"), node("z.example"),
+                                                    dict(node("relay.example"), name="回国专用")]}),
+                 full.community.CACHE: json.dumps({"version": 1, "entries": entries})}
+        self.public_fetch.side_effect = lambda path, size: files[path]
+        self.exercise()
+        self.assertEqual(self.checked, {"x.example", "y.example", "z.example", "free.example", "auto.example"})
+        groups = dict(self.calls)
+        saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])
+        self.assertEqual({n["server"] for n in saved["nodes"]}, {"x.example", "free.example", "auto.example"})
+        self.assertEqual({n["server"] for n in saved["retry"]}, {"y.example", "z.example"})
+        self.assertEqual(len(saved["quality"]["nodes"]), 5)
+        for fmt, name in (("clash", "clash.yaml"), ("clash-smart", "clash-smart.yaml"),
+                          ("surge", "surge.conf"), ("surge", "surge-proxy.conf")):
+            content = groups[fmt][name]["content"]
+            for host in ("x.example", "free.example", "auto.example"):
+                self.assertIn(host, content)
+            for marker in ("relay.example", "z.example", "quality", "china_cache", "dialer-proxy", "FreeNodes"):
+                self.assertNotIn(marker, content)
+        report = summary.read_text()
+        self.assertEqual(report.count("FreeNodes 新增收录=1，AutoMerge 新增收录=1"), 2)
+        self.assertIn("|国内 TCP 未通仍收录|1|", report)
 
     def test_only_first_pass_rejects_enter_recovery_then_regular_geo_and_both_clients(self):
         summary = self.tmp / "summary.md"

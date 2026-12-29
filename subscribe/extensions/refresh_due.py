@@ -26,7 +26,7 @@ def parsed_time(value):
         return None
 
 
-def should_start(event: str, runs: list[dict], current_id: int, now=None) -> tuple[bool, str]:
+def should_start(event: str, runs: list[dict], current_id: int, now=None, job_result=None) -> tuple[bool, str]:
     if event != "schedule":
         return True, "manual trigger always executes"
     now = now or datetime.now(timezone.utc)
@@ -48,6 +48,9 @@ def should_start(event: str, runs: list[dict], current_id: int, now=None) -> tup
             age < RECENT_START_SECONDS or
             (finished is not None and 0 <= (now - finished).total_seconds() < RECENT_FINISH_SECONDS)
         ):
+            # A green workflow can consist solely of a successful scheduling guard.
+            if job_result and job_result(entry["id"]) != "success":
+                continue
             return False, f"Refresh {entry.get('id')} already succeeded recently"
     return True, "no recent successful or active Refresh"
 
@@ -80,7 +83,8 @@ def main():
                     lambda rid: process_conclusion(repo, token, rid), run_id
                 )
             else:
-                due, why = should_start(event, runs, run_id)
+                due, why = should_start(event, runs, run_id,
+                                        job_result=lambda rid: process_conclusion(repo, token, rid))
         except (OSError, KeyError, ValueError, TypeError) as exc:
             # Ordinary scheduled Refresh stays available during API errors,
             # but a standby must never guess that the primary is absent.

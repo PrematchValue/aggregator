@@ -1006,6 +1006,7 @@ class ProcessConfig:
     update: UpdateConfig = field(default_factory=UpdateConfig)
     delay: int = 5000
     crawl: CrawlConfig | None = None
+    community: dict = field(default_factory=dict)
 
     @classmethod
     def parse(cls, data: dict[str, object]) -> ProcessConfig:
@@ -1030,6 +1031,7 @@ class ProcessConfig:
             update=UpdateConfig.parse(obj.field("update")),
             delay=obj.integer("delay", default=5000, minimum=50) or 5000,
             crawl=CrawlConfig.parse(obj.field("crawl"), storage),
+            community=data["community"] if isinstance(data.get("community"), dict) else {},
         )
 
     def verify(self, pushtool: PushTo | None) -> None:
@@ -1053,4 +1055,6 @@ class ProcessConfig:
         }
         if self.crawl is not None:
             payload["crawl"] = self.crawl.to_dict()
+        if self.community:
+            payload["community"] = dict(self.community)
         return payload

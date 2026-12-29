@@ -326,14 +326,14 @@ def _recover(targets, relays, stats, deadline):
     return passed
 
 
-def recover(pool, remaining, existing):
+def recover(pool, remaining, existing, *, sample=(), confirmed=None):
     """Recover only explicit failures. Return clean targets and a separate in-memory route table."""
     stats = Counter({"两轮未通过": len(remaining), "大陆独立出口": 0, "实际复测节点": 0,
                      "新增": 0, "其中专用源找回": 0})
     try:
         targets = [n for n in remaining if _eligible(n, target=True)]
         stats["可安全复测"] = len(targets)
-        if not targets:
+        if not targets and not sample:
             return [], {}, stats
         relays = discover(pool, stats)
         stats["大陆独立出口"] = len(relays)
@@ -354,6 +354,19 @@ def recover(pool, remaining, existing):
         by_name = {node["name"]: routes[node_identity(node)] for node in additions}
         stats["新增"] = len(additions)
         stats["其中专用源找回"] = sum(bool(route.relay.node.get("_relay_only")) for route in by_name.values())
+        # An optional small sample of already-live public endpoints is evidence only.
+        # It never replaces successful nodes or consumes the recovery budget.
+        if sample and confirmed is not None:
+            try:
+                candidates = [n for n in sample if _eligible(n, target=True)
+                              and live._endpoint(n) not in relay_servers][:12]
+                audit = Counter()
+                checked = _recover(candidates, relays, audit, time.monotonic() + 45)
+                confirmed.update(node_identity(n) for n, _ in checked)
+                stats["已通节点大陆抽测"] = audit["实际复测节点"]
+                stats["抽测通过"] = len(checked)
+            except Exception:
+                stats["抽测异常跳过"] = 1
         return additions, by_name, stats
     except Exception as exc:
         logger.warning("大陆出口复测跳过（%s），保留原流程结果", type(exc).__name__)

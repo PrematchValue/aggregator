@@ -12,7 +12,7 @@ import utils
 from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
 from crawl.helpers import naming_task
 from discovery import collect_airport, parse_records
-from extensions import mainland, mainland_sources
+from extensions import community, mainland, mainland_sources, quality
 from extensions.client_nodes import core_filter, normalize_nodes
 from extensions.connection_check import recover_failed
 from extensions.geo_labels import label_verified_nodes
@@ -77,11 +77,14 @@ class FullRefresh:
         item = pc.storage.items[self.group.targets["clash"]]
         self.username, self.gist_id, self.token = item.username, item.gist_id, pc.storage.token
         self.threads = threads
+        self.options = pc.community
         os.environ["AGGREGATOR_CAPTURE_NODE_DNS"] = "1"
+        os.environ["AGGREGATOR_CAPTURE_DELAY"] = "1"
         os.environ["AGGREGATOR_CN_RELAYS"] = "1"
         files = gist_files(self.gist_id, self.token)
-        self.previous = nodes_from_files(files)
-        self.retire_legacy = "flclash-smart.yaml" in files
+        self.state = {}
+        self.previous = nodes_from_files(files, state=self.state)
+        self.previous.extend(self.state.get("retry", []))
         self.history = SubscriptionHistory.load(files, pc.crawl.max_fails)
         self.history.recover(self.gist_id, self.token)
         self.public = {url for site in pc.sites if site.enable for url in site.nodes.subscribe_list()}
@@ -155,13 +158,33 @@ class FullRefresh:
         previous = [n for n in previous if publishable(n)]
         metrics["普通及历史同节点隔离"] = before - len(fresh) - len(previous)
         self.report("回国节点独立采集（仅供复测）", metrics)
+        self.previous = previous
+        self.fresh = {node_identity(n) for n in fresh}
         merged, recovered = merge_candidates(fresh, previous)
         for node in merged:
             # Neither a channel nor an old snapshot may bypass the live check.
             node.pop("sub", None)
+            node.pop("delay", None)
             node["liveness"] = True
         if merged:
             merged = core_filter(merged, counts, candidates=True)
+        # Validate incremental data separately so it cannot replace a known endpoint,
+        # change its DNS hints, or break the working set with a malformed profile.
+        self.community = community.Community()
+        if time.monotonic() - self.started <= RECHECK_CUTOFF:
+            try:
+                additions = self.community.collect(self.options, merged, publishable)
+                merged.extend(additions)
+            except Exception as exc:
+                logger.warning("增量源异常（%s），保留原有候选", type(exc).__name__)
+                self.community = community.Community()
+                self.community.stats["增量源跳过"] = 1
+        else:
+            self.community.stats["剩余时间不足"] = 1
+        signals = Counter(self.community.signal(node) for node in merged)
+        self.community.stats.update({"国内 TCP 可达": signals[True], "国内 TCP 未通": signals[False],
+                                     "无有效探针数据": signals[None]})
+        self.report("外部来源及国内探针（只读取公开结果）", self.community.stats)
         self.relay_pool = dedicated + [dict(n) for n in merged]
         if isolated:
             try:
@@ -191,6 +214,17 @@ class FullRefresh:
 
     def publish(self, live, converter, *, failed=()):
         # Both lists come from the same de-duplicated check. Never replace first-pass successes.
+        delays = {}
+        for n in live:
+            value = n.pop("delay", None)
+            if type(value) is int and 0 < value <= 60000:
+                delays[node_identity(n)] = value
+
+        def priority(n):
+            # Keep all previous recovery slots ahead of new, unproven sources.
+            return (node_identity(n) in self.community.sources, self.community.signal(n) is not True)
+
+        failed = sorted(failed, key=priority)
         recovered, checked = recover_failed(failed)
         combined = live + recovered
         self.report("首轮落选节点补测（GitHub 网络）", {
@@ -207,12 +241,17 @@ class FullRefresh:
         # A local error or an incomplete CF batch is not a confirmed second failure.
         direct_ids = {node_identity(n) for n in combined}
         remaining = [n for n in failed[:checked] if node_identity(n) not in direct_ids]
+        confirmed = set()
+        sample = [n for n in nodes if node_identity(n) in self.community.sources]
+        sample.sort(key=lambda n: self.community.signal(n) is not True)
         # The Actions job has 330 minutes. Keep a margin for the existing conversion,
         # 20-minute client recheck and independent uploads even on slow collection runs.
         if time.monotonic() - self.started > RECHECK_CUTOFF:
             extra, routes, stats = [], {}, {"剩余时间不足，跳过额外复测": 1}
         else:
-            extra, routes, stats = mainland.recover(self.relay_pool, remaining, nodes)
+            extra, routes, stats = mainland.recover(self.relay_pool, remaining, nodes,
+                                                     sample=sample, confirmed=confirmed)
+            confirmed.update(node_identity(n) for n in extra)
         self.report("大陆出口补测（独立出口，成功后只收录末端节点）", stats)
         nodes.extend(extra)
         self.report("连通与出口检测", {
@@ -224,8 +263,20 @@ class FullRefresh:
         })
         if not nodes:
             raise RuntimeError("无法确认出口地区，保留上次订阅和快照")
-        self.shared["verified-nodes.json"] = {"content": snapshot_content(nodes)}
+        try:
+            ordered, ratings, retry, details = quality.rank(
+                nodes, self.previous, live, failed, self.fresh, self.community,
+                self.state.get("quality", {}), delays, confirmed)
+            snapshot = snapshot_content(ordered, quality=ratings, retry=retry)
+            nodes = ordered
+            self.report("质量评分（仅同地区排序，无淘汰线）", details)
+        except Exception as exc:
+            logger.warning("评分不可用（%s），按原顺序发布所有已验证节点", type(exc).__name__)
+            snapshot = snapshot_content(nodes)
+        self.shared["verified-nodes.json"] = {"content": snapshot}
+        arrivals = {n["name"]: self.community.sources[node_identity(n)] for n in nodes
+                    if node_identity(n) in self.community.sources}
         publish_profiles(nodes, self.group.targets, converter, self.username, self.gist_id, self.token,
-                         shared=self.shared, retire_legacy=self.retire_legacy,
+                         shared=self.shared,
                          require_primary=True, recheck_rendered=True, recovered_names=recovered_names,
-                         cn_routes=routes)
+                         cn_routes=routes, arrivals=arrivals)

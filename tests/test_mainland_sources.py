@@ -43,9 +43,9 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(feeds._read(("a", "b", "json")), {("socks5", "8.8.4.4", 1080)})
 
     def test_temporary_errors_redirects_and_size_limits(self):
-        with patch.object(feeds.http.client, "HTTPSConnection") as factory:
+        with patch.object(feeds.urllib.request, "build_opener") as factory:
             conn = factory.return_value
-            resp = conn.getresponse.return_value.__enter__.return_value
+            resp = conn.open.return_value.__enter__.return_value
             resp.status = 302
             self.assertEqual(feeds._read(feeds.FEEDS[1]), set())
             resp.read.assert_not_called()
@@ -53,10 +53,13 @@ class FeedTests(unittest.TestCase):
             resp.read.return_value = b"x" * (512 * 1024 + 1)
             with self.assertRaises(ValueError):
                 feeds._download("a", "uri")
-            conn.request.side_effect = TimeoutError("sensitive")
+            conn.open.side_effect = TimeoutError("sensitive")
             self.assertEqual(feeds.collect(Counter()), [])
-            factory.assert_called_with("raw.githubusercontent.com", timeout=8)
-            self.assertEqual(conn.close.call_count, 2 + len(feeds.FEEDS))
+            self.assertIsInstance(factory.call_args.args[0], feeds._NoRedirect)
+            self.assertIsNone(factory.call_args.args[0].redirect_request())
+            self.assertEqual(conn.open.call_args.args[0].host, "raw.githubusercontent.com")
+            self.assertEqual(conn.open.return_value.__exit__.call_count, 2)
+            self.assertEqual(conn.open.call_count, 2 + len(feeds.FEEDS))
 
     def test_diverse_rotating_selection_and_project_level_agreement(self):
         data = {"one": "\n".join(f"8.8.8.{i}:80" for i in range(1, 200)), "two": "8.8.8.1:80\n9.9.9.9:80",
@@ -113,6 +116,7 @@ class RelayBoundaryTests(unittest.TestCase):
 
     def test_previously_published_duplicate_isolated_without_blocking_other_accounts(self):
         session = full.FullRefresh.__new__(full.FullRefresh)
+        session.options = {}
         session.started = time.monotonic()
         session.history = Mock(stats=Counter())
         session.previous = [dict(OTHER, name="old", server=HOP["server"], port="1080", type="socks5")]

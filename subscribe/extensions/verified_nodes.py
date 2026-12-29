@@ -1,4 +1,4 @@
-"""One rolling snapshot of verified nodes; no permanent node pool or rotation.
+"""One rolling snapshot of verified nodes, with bounded retries for transient failures.
 
 The existing Gist is the sole persistence store. Every new Refresh merges the
 last verified snapshot with newly acquired nodes and subjects both to the
@@ -61,8 +61,7 @@ def merge_candidates(fresh: list[dict], old: list[dict]) -> tuple[list[dict], in
     return output, added_old
 
 
-def snapshot_content(nodes: list[dict]) -> str:
-    """Only publish nodes that passed liveness AND egress validation."""
+def _clean(nodes):
     clean, seen = [], set()
     for node in nodes:
         if not _valid(node) or node.get("_relay_only") or node.get("dialer-proxy"):
@@ -78,8 +77,20 @@ def snapshot_content(nodes: list[dict]) -> str:
         if dns_hint := metadata(node):
             record[KEY] = dns_hint
         clean.append(record)
-    return json.dumps({"version": 1, "nodes": clean}, ensure_ascii=False, sort_keys=True,
+    return clean
+
+
+def snapshot_content(nodes: list[dict], *, quality=None, retry=()) -> str:
+    """Only verified nodes go in nodes. Pending retries are not client outputs."""
+    payload = {"version": 1, "nodes": _clean(nodes)}
+    if quality:
+        payload["quality"] = quality
+        payload["retry"] = _clean(retry)[:max(0, MAX_NODES - len(payload["nodes"]))]
+    result = json.dumps(payload, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":")) + "\n"
+    if quality and len(result.encode("utf-8")) > MAX_BYTES:
+        return snapshot_content(nodes)
+    return result
 
 
 def _read_url(url: str, token: str = "") -> str:
@@ -129,13 +140,19 @@ def gist_files(gist_id: str, token: str, revision: str = "") -> dict:
     return gist["files"]
 
 
-def nodes_from_files(files: dict) -> list[dict]:
+def nodes_from_files(files: dict, *, state=None) -> list[dict]:
     history = files.get(SNAPSHOT)
     if isinstance(history, dict):
         payload = json.loads(_file_content(history))
         if not isinstance(payload, dict) or payload.get("version") != 1:
             raise ValueError("Invalid verified node snapshot version")
         nodes = payload.get("nodes")
+        if state is not None and isinstance(payload.get("quality"), dict):
+            state["quality"] = payload["quality"]
+            retry = payload.get("retry", [])
+            if isinstance(retry, list) and len(retry) <= MAX_NODES:
+                state["retry"] = [n for n in retry if _valid(n) and not n.get("_relay_only")
+                                  and not n.get("dialer-proxy")]
     elif isinstance(files.get("clash.yaml"), dict):
         # Only for migration from the upstream-first build. Not a second pool.
         profile = yaml.safe_load(_file_content(files["clash.yaml"]))
