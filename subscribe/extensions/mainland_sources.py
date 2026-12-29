@@ -24,7 +24,7 @@ FEEDS = (
     ("SolVPN", "SoliSpirit/SolVPN/main/ProxyList/Countries/socks5/China.txt", "socks5"),
     ("SolVPN", "SoliSpirit/SolVPN/main/ProxyList/Countries/http/China.txt", "http"),
 )
-LIMIT = 96
+LIMIT = 320
 _ADDRESS = re.compile(r"([0-9.]{7,15}):([0-9]{1,5})")
 
 
@@ -76,7 +76,11 @@ def _rows(body, fmt):
 def _read(feed):
     _, path, fmt = feed
     try:
-        body = _download(path, fmt)
+        try:
+            body = _download(path, fmt)
+        except (OSError, http.client.HTTPException):
+            # One retry for a transient read failure. Never relax TLS or follow a redirect.
+            body = _download(path, fmt)
         # Never import upstream YAML, credentials, hostnames, routes or executable settings.
         return {(kind, host, port) for kind, host, port in _rows(body, fmt)
                 if kind in ("http", "socks5") and type(port) is int and 0 < port <= 65535
@@ -86,7 +90,7 @@ def _read(feed):
 
 
 def collect(stats):
-    """Choose a bounded, rotating sample, one endpoint per IP across all feeds."""
+    """Choose a bounded, rotating sample, distinct IPs first across all feeds."""
     sources = defaultdict(set)
     with ThreadPoolExecutor(max_workers=4) as pool:
         for (project, _, _), keys in zip(FEEDS, pool.map(_read, FEEDS), strict=True):
@@ -118,6 +122,13 @@ def collect(stats):
         if len(chosen) >= LIMIT:
             break
     selected = sorted(chosen.values(), key=lambda key: -len(votes[key]))
+    # Different ports/protocols on one address can expose different ingress paths.
+    # Preserve diversity first and use the remaining budget for corroborated alternatives.
+    if len(selected) < LIMIT:
+        unused = sorted(votes.keys() - set(selected))
+        rng.shuffle(unused)
+        unused.sort(key=lambda key: -len(votes[key]))
+        selected.extend(unused[:LIMIT - len(selected)])
     stats["去重地址与协议"] = len(votes)
     stats["多项目共同收录"] = sum(len(votes[key]) > 1 for key in selected)
     stats["本轮专用候选"] = len(selected)

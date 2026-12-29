@@ -81,18 +81,15 @@ class CommunityTests(unittest.TestCase):
         self.assertIsNone(data.signal(node(network="quic")))
         self.assertIsNone(data.signal(node("b.example")))
 
-    def test_mainland_sample_does_not_become_a_route_or_replacement(self):
-        target = node()
+    def test_all_sources_including_previous_nodes_enter_mainland_testing(self):
+        targets = [node(f"target{i}.example") for i in range(38)]
         hop = mainland.Relay(node("relay.example"), mainland.Exit("8.8.8.8", "CN", "移动"), 1)
         result = mainland.Exit("1.1.1.1", "JP")
-        seen = set()
         with patch.object(mainland, "discover", return_value=[hop]), \
-             patch.object(mainland, "_batch", return_value=[(result, 1)]) as batch:
-            extra, routes, counts = mainland.recover([], [], [target], sample=[target], confirmed=seen)
-        self.assertEqual((extra, routes), ([], {}))
-        self.assertEqual(batch.call_args.args[0], [(target, hop)])
-        self.assertEqual(seen, {ident(target)})
-        self.assertEqual(counts["抽测通过"], 1)
+             patch.object(mainland, "_batch", side_effect=lambda entries, _: [(result, 1)] * len(entries)):
+            selection = mainland.screen([], targets, float("inf"))
+        self.assertEqual(set(selection.routes), set(map(ident, targets)))
+        self.assertEqual(selection.stats["实际首测节点"], len(targets))
 
 
 class QualityTests(unittest.TestCase):
@@ -101,11 +98,45 @@ class QualityTests(unittest.TestCase):
         nodes = [a, c, b]
         data = feeds.Community(probes={("a.example", 443): False, ("b.example", 443): True})
         ranked, state, retry, stats = quality.rank(nodes, [], nodes, [], set(), data, {}, {}, set())
-        self.assertEqual(ranked, [b, c, a])
+        self.assertEqual(ranked, [c, b, a])
         self.assertEqual(state["nodes"][ident(a)]["score"], state["nodes"][ident(c)]["score"])
         self.assertEqual((retry, stats["国内 TCP 未通仍收录"]), ([], 1))
         self.assertEqual(b["name"], "🇯🇵 日本 002")
         self.assertNotIn("score", str(ranked))
+
+    def test_merge_contiguous_countries_and_number_after_platform_filtering(self):
+        from extensions.profile_publish import _final_labels
+        sample = [("🇬🇧 英国", 2), ("🇰🇷 韩国", 1), ("🇺🇸 美国", 4), ("🇬🇧 英国", 1), ("🇯🇵 日本", 9)]
+        sources = [dict(node(f"edge{i}.example"), name=f"{region} {number:03d}")
+                   for i, (region, number) in enumerate(sample)]
+        ordered, *_ = quality.rank(sources, [], sources, [], set(), feeds.Community(), {}, {}, {ident(sources[3])})
+        self.assertEqual([n["name"] for n in ordered],
+                         ["🇯🇵 日本 009", "🇺🇸 美国 004", "🇰🇷 韩国 001", "🇬🇧 英国 001", "🇬🇧 英国 002"])
+        profile = yaml.safe_dump({"proxies": [sources[0], sources[2], sources[4]]})
+        changed, hints = _final_labels(profile, "clash", ordered)
+        self.assertEqual(yaml.safe_load(changed)["proxies"], hints)
+        self.assertEqual([n["name"] for n in hints], ["🇯🇵 日本 001", "🇺🇸 美国 001", "🇬🇧 英国 001"])
+        self.assertEqual([n["server"] for n in hints], ["edge4.example", "edge2.example", "edge0.example"])
+
+    def test_skips_preserve_both_attempts_and_repair_charged_non_measurements(self):
+        a, b = node(), node("b.example")
+        state = {"nodes": {ident(b): {"history": [1], "missed": 1}}}
+        for measured, expected in ((False, 0), (True, 1), (False, 1), (True, 2), (False, 2)):
+            _, state, pending, _ = quality.rank([a], [a,b], [a], [b] if measured else [], set(),
+                                                feeds.Community(), state, {}, set())
+            self.assertEqual(pending, [b])
+            self.assertEqual(state["nodes"][ident(b)]["missed"], expected)
+        self.assertEqual(state["nodes"][ident(b)]["history"], [1, 0, 0])
+
+    def test_mainland_first_even_if_direct_score_is_higher_and_latencies_never_mix(self):
+        a, b = node(), node("b.example", 2)
+        state = {"nodes": {ident(b): {"history": [1, 0, 0], "ms": [12]}}}
+        ranked, state, _, _ = quality.rank([a, b], [], [a], [], set(), feeds.Community(),
+                                            state, {ident(a): 100}, {ident(b)}, cn_times={ident(b): 2500})
+        self.assertEqual(ranked, [b, a])
+        self.assertLess(state["nodes"][ident(b)]["score"], state["nodes"][ident(a)]["score"])
+        self.assertEqual(state["nodes"][ident(b)]["ms"], [12])
+        self.assertEqual(state["nodes"][ident(b)]["cn_ms"], [2500])
 
     def test_delay_only_from_the_first_url_and_only_when_both_passed(self):
         a, b = node(), node("b.example")

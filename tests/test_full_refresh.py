@@ -306,7 +306,7 @@ class ProcessIntegrationTests(unittest.TestCase):
         summary = self.tmp / "summary.md"
         self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
         self.exercise(recover={"z.example"})
-        self.cn_discover.assert_not_called()
+        self.cn_discover.assert_called_once()
         self.second.assert_called_once()
         self.assertTrue(self.second.call_args.kwargs["recovery"])
         self.assertEqual([n["server"] for n in self.second.call_args.args[0]], ["z.example"])
@@ -337,34 +337,103 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
 
         def simulate(batch, deadline):
-            for item, via in batch:
-                self.assertEqual(item["server"], "z.example" if via else "relay.example")
-            return [(target if via else relay.exit, 1) for _, via in batch]
+            return [(target if item["server"] == "z.example" else None, 1) for item, via in batch]
 
         with patch.object(mainland, "_batch", side_effect=simulate) as test:
             self.exercise()
-        self.assertEqual(test.call_count, 3)
+        self.assertEqual(sum(len(c.args[0]) for c in test.call_args_list), 3)
+        self.assertEqual(self.checked, {"x.example", "y.example"})
         self.assertCountEqual([n["server"] for n in self.cn_discover.call_args.args[0]],
                               ["x.example", "y.example", "z.example"])
         self.assertEqual([n["server"] for n in self.after_conversion.call_args.args[0]], ["x.example"])
         groups = dict(self.calls)
         for fmt in ("clash", "clash-smart"):
             doc = yaml.safe_load(groups[fmt][fmt + ".yaml"]["content"])
-            self.assertEqual([n["server"] for n in doc["proxies"][:-1]], ["x.example", "z.example"])
+            self.assertEqual([n["server"] for n in doc["proxies"][:-1]], ["z.example", "x.example"])
             japan = next(g for g in doc["proxy-groups"] if g["name"] == "日本节点")
             self.assertEqual(japan["proxies"], ["🇯🇵 日本 001", "🇯🇵 日本 002"])
             self.assertEqual("rule-providers" in doc, fmt == "clash-smart")
-        self.assertIn("🇯🇵 日本 002 = trojan, z.example", groups["surge"]["surge-proxy.conf"]["content"])
+        self.assertIn("🇯🇵 日本 001 = trojan, z.example", groups["surge"]["surge-proxy.conf"]["content"])
         saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"]
-        self.assertEqual([n["server"] for n in saved], ["x.example", "z.example"])
+        self.assertEqual([n["server"] for n in saved], ["z.example", "x.example"])
         report = summary.read_text()
-        self.assertEqual(report.count("大陆出口另增=1"), 2)
+        self.assertEqual(report.count("大陆首测收录=1"), 2)
         for secret in ("relay.example", "8.8.8.8", "dialer-proxy", "cn-hop-"):
             self.assertNotIn(secret, str(groups) + report)
 
-    def test_incomplete_cf_never_counts_as_failure_for_mainland(self):
+    def test_incomplete_github_recovery_does_not_consume_retries(self):
         self.exercise(recovery_error=True)
-        self.cn_discover.assert_not_called()
+        self.cn_discover.assert_called_once()
+        state = json.loads(dict(self.calls)["clash"]["verified-nodes.json"]["content"])
+        missed = state["quality"]["nodes"][full.node_identity(node("z.example"))]["missed"]
+        self.assertEqual(missed, 0)
+
+    def test_sufficient_mainland_skips_direct_and_does_not_reprobe_one_good_path(self):
+        via = mainland.Relay(node("hop.example"), mainland.Exit("8.8.8.8", "CN"), 1)
+        self.cn_discover.return_value = [via]
+        def run(batch, deadline):
+            return [(mainland.Exit("1.1.1.1", "JP") if n["server"] != "y.example" else None, 1)
+                    for n, r in batch]
+        with patch.object(output, "MINIMUMS", {"总数": 2, "日本节点": 2}), \
+             patch.object(mainland, "_batch", side_effect=run) as checker, \
+             patch("pipeline.check_alive_proxies") as direct:
+            self.exercise()
+        self.assertEqual(sum(len(c.args[0]) for c in checker.call_args_list), 3)
+        direct.assert_not_called()
+        self.after_conversion.assert_not_called()
+        self.locate.assert_not_called()
+        self.second.assert_not_called()
+        self.assertFalse(self.checked)
+        self.assertEqual(len(self.calls), 4)
+        self.assertNotIn("y.example", dict(self.calls)["clash"]["clash.yaml"]["content"])
+
+    def test_surge_conversion_shortfall_supplements_before_any_upload(self):
+        via = mainland.Relay(node("hop.example"), mainland.Exit("8.8.8.8", "CN"), 1)
+        self.cn_discover.return_value = [via]
+        def run(batch, deadline):
+            return [(mainland.Exit("1.1.1.1", "JP") if n["server"] != "x.example" else None, 1)
+                    for n, r in batch]
+        converted = self.fake_converter
+        observed = []
+        def without_one_protocol(binname, artifact):
+            result = converted(binname, artifact)
+            if artifact == "convert_surge":
+                path = self.tmp / "subconverter/surge.conf"
+                observed.append(len(self.calls))
+                path.write_text("".join(line for line in path.read_text().splitlines(True) if "y.example" not in line))
+            return result
+        self.fake_converter = without_one_protocol
+        with patch.object(output, "MINIMUMS", {"总数": 2, "日本节点": 2}), \
+             patch.object(mainland, "_batch", side_effect=run):
+            self.exercise()
+        self.assertEqual(observed, [0, 0])
+        self.assertEqual(self.checked, {"x.example"})
+        self.assertEqual(len(self.calls), 4)
+        pure = dict(self.calls)["surge"]["surge-proxy.conf"]["content"]
+        self.assertIn("日本 001 = trojan, z.example", pure)
+        self.assertIn("日本 002 = trojan, x.example", pure)
+        self.assertNotIn("日本 003", pure)
+
+    def test_complete_mainland_failure_runs_full_github_checks(self):
+        via = mainland.Relay(node("hop.example"), mainland.Exit("8.8.8.8", "CN"), 1)
+        self.cn_discover.return_value = [via]
+        with patch.object(mainland, "_batch", side_effect=lambda entries, _: [(None, 1)] * len(entries)):
+            self.exercise(recover={"z.example"})
+        self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
+        saved = json.loads(dict(self.calls)["clash"]["verified-nodes.json"]["content"])
+        self.assertEqual([n["server"] for n in saved["nodes"]], ["x.example", "z.example"])
+        self.assertFalse(any(n["mainland"] for n in saved["quality"]["nodes"].values()))
+
+    def test_shortages_protect_main_regions_even_when_total_is_large(self):
+        names = [f"🇺🇸 美国 {i:03}" for i in range(150)]
+        missing = output.shortages(names)
+        self.assertEqual(missing["总数"], 0)
+        self.assertEqual(missing["台湾节点"], 2)
+        self.assertEqual(missing["香港节点"], 5)
+        self.assertEqual(missing["日本节点"], 5)
+        self.assertEqual(missing["狮城节点"], 5)
+        self.assertEqual(missing["美国节点"], 0)
+
 
     def test_public_return_sources_only_reach_the_hop_and_never_the_outputs(self):
         summary = self.tmp / "summary.md"
@@ -398,16 +467,17 @@ class ProcessIntegrationTests(unittest.TestCase):
         with patch.object(mainland, "_batch", side_effect=simulate):
             self.exercise()
         self.assertEqual(observed[0], ("8.8.4.4", None))
-        self.assertEqual(observed.count(("z.example", "8.8.4.4")), 2)
-        self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
+        self.assertEqual(observed.count(("z.example", "8.8.4.4")), 1)
+        self.assertFalse(self.checked)
+        self.after_conversion.assert_not_called()
         groups = dict(self.calls)
         self.assertEqual(set(groups), {"clash", "clash-smart", "surge", "singbox", "v2ray"})
         saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"]
-        self.assertEqual([n["server"] for n in saved], ["x.example", "z.example"])
+        self.assertCountEqual([n["server"] for n in saved], ["x.example", "y.example", "z.example"])
         report = summary.read_text()
-        for text in ("|专用源已查|1|", "|专用源独立出口|1|", "|其中专用源找回|1|"):
+        for text in ("|专用源已查|1|", "|专用源独立出口|1|", "|其中专用源通过|3|"):
             self.assertIn(text, report)
-        self.assertEqual(report.count("其中专用源收录=1"), 2)
+        self.assertEqual(report.count("其中专用源收录=3"), 2)
         for value in ("8.8.4.4", "223.5.5.5", "private-label", "dialer-proxy",
                       "_relay_only", "cn-hop-", "回国复测 0", "proxies/countries/CN"):
             self.assertNotIn(value, str(groups) + report)
@@ -528,13 +598,14 @@ class ProcessIntegrationTests(unittest.TestCase):
             if artifact == "convert_surge":
                 path = self.tmp / "subconverter/surge.conf"
                 extra = ("🇩🇪 德国 023 = ss, bad.example, 443, encrypt-method=2022-blake3-chacha20-poly1305, "
-                         "password=fixture-rejected, udp-relay=true\n"
-                         "🇺🇸 美国 001 = ss, ok.example, 443, encrypt-method=aes-256-gcm, password=fixture-ok\n")
-                path.write_text(path.read_text().replace("[Rule]", extra + "[Rule]"))
+                         "password=fixture-rejected, udp-relay=true\n")
+                path.write_text(path.read_text().replace("[Rule]", extra + "[Rule]").replace(
+                    "trojan, z.example, 443, password=test",
+                    "ss, z.example, 443, encrypt-method=aes-256-gcm, password=fixture-ok"))
             return result
 
         self.fake_converter = converted
-        self.exercise()
+        self.exercise(recover={"z.example"})
         group = dict(self.calls)["surge"]
         for key in ("surge.conf", "surge-proxy.conf"):
             text = group[key]["content"]

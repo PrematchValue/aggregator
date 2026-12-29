@@ -37,8 +37,20 @@ export default {
         return new Response("Subscription unavailable", { status: 502 });
       }
 
+      let body = request.method === "HEAD" ? null : response.body;
+      if (file === "surge.conf" && body) {
+        // Keep managed refreshes on this delivery host. Do not forward query strings,
+        // credentials, the upstream Gist URL or a different profile's path.
+        const profile = await response.text();
+        const header = /^#!MANAGED-CONFIG[ \t]+\S+([^\r\n]*)/;
+        if (!header.test(profile) || (profile.match(/^#!MANAGED-CONFIG/gm) || []).length !== 1) {
+          return new Response("Subscription unavailable", {status: 502});
+        }
+        body = profile.replace(header, (_, options) =>
+          `#!MANAGED-CONFIG https://${url.host}/surge.conf${options}`);
+      }
       return new Response(
-        request.method === "HEAD" ? null : response.body,
+        body,
         {
           status: 200,
           headers: {

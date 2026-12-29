@@ -9,7 +9,10 @@ const ask = (path, method = "GET") =>
 globalThis.fetch = async (url, init) => {
   calls.push(url);
   assert.equal(init.cf.cacheTtl, 0);
-  return new Response("test data");
+  const body = url.endsWith("/surge.conf")
+    ? `#!MANAGED-CONFIG ${env.GIST_ROOT}surge.conf interval=86400 strict=true\r\n[Proxy]\n测试`
+    : "test data";
+  return new Response(body);
 };
 for (const path of ["clash.yaml", "clash-smart.yaml", "v2ray.txt",
                     "singbox.json", "surge.conf", "surge-proxy.conf", "surge-node-dns.sgmodule"]) {
@@ -17,7 +20,10 @@ for (const path of ["clash.yaml", "clash-smart.yaml", "v2ray.txt",
     const res = await ask(path + "?update=1", method);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "no-store");
-    assert.equal(await res.text(), method === "HEAD" ? "" : "test data");
+    const expected = path === "surge.conf"
+      ? "#!MANAGED-CONFIG https://fixture.example/surge.conf interval=86400 strict=true\r\n[Proxy]\n测试"
+      : "test data";
+    assert.equal(await res.text(), method === "HEAD" ? "" : expected);
     assert.equal(calls.at(-1), env.GIST_ROOT + path);
   }
 }
@@ -26,6 +32,10 @@ for (const path of ["", "flclash-smart.yaml", "constructor", "verified-nodes.jso
 }
 assert.equal((await ask("clash.yaml", "POST")).status, 405);
 assert.equal(calls.length, 14);
+for (const invalid of ["", "[Proxy]\n", "#!MANAGED-CONFIG https://a\n#!MANAGED-CONFIG https://b\n"]) {
+  globalThis.fetch = async () => new Response(invalid);
+  assert.equal((await ask("surge.conf")).status, 502);
+}
 globalThis.fetch = async () => new Response("unavailable", {status: 404});
 assert.equal((await ask("surge.conf")).status, 502);
 globalThis.fetch = async () => { throw new Error("offline"); };

@@ -9,9 +9,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from collections import defaultdict
 
-ORDER = ("HK", "TW", "JP", "SG", "KR", "US", "GB", "DE", "FR", "NL", "CA", "AU", "CN")
+ORDER = ("HK", "TW", "JP", "SG", "US", "KR", "GB", "DE", "FR", "NL", "CA", "AU", "CN")
 ALIASES = {"香港": "HK", "中国香港": "HK", "香港特别行政区": "HK",
            "台湾": "TW", "中国台湾": "TW", "澳门": "MO", "中国澳门": "MO",
            "韩国": "KR", "南韩": "KR", "美国": "US", "英国": "GB"}
@@ -92,3 +93,27 @@ def label_groups(grouped, existing=()):
             clean["name"] = f"{prefix}{index:03d}"
             output.append(clean)
     return output
+
+
+def country_order(name):
+    flag = name[:2]
+    code = "".join(chr(ord(c) - 0x1F1E6 + 65) for c in flag if "🇦" <= c <= "🇿")
+    return (ORDER.index(code) if code in ORDER else len(ORDER), name.rsplit(" ", 1)[0])
+
+
+def continuous_names(names):
+    """Renumber only generated country labels, in the supplied quality order."""
+    counts = defaultdict(int)
+    result = {}
+    for name in names:
+        if name in result:
+            raise ValueError("节点名称重复")
+        prefix, _, number = name.rpartition(" ")
+        if re.fullmatch(r"[🇦-🇿]{2} .+", prefix) and number.isascii() and number.isdigit():
+            counts[prefix] += 1
+            result[name] = f"{prefix} {counts[prefix]:03d}"
+        else:
+            result[name] = name
+    if len(set(result.values())) != len(result):
+        raise ValueError("重编号后存在重名节点")
+    return result

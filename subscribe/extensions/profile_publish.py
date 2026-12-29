@@ -15,6 +15,8 @@ import subconverter
 import utils
 from config.models import StorageItem
 from extensions.client_nodes import check_clash
+from extensions.geo_labels import continuous_names
+from extensions.profile_layout import region_of
 from extensions.surge_provider import check_surge
 from extensions.node_dns import log_stage
 from logger import logger
@@ -23,10 +25,60 @@ PATH = str(Path(__file__).resolve().parents[2])
 DATA_BASE = os.path.join(PATH, "data")
 
 
+MINIMUMS = {"总数": 100, "香港节点": 5, "台湾节点": 2, "日本节点": 5, "狮城节点": 5, "美国节点": 10}
+
+
+class SupplementNeeded(Exception):
+    """Client-specific filtering left too few nodes. Nothing has been uploaded yet."""
+
+
+def shortages(names):
+    counts = Counter(map(region_of, names))
+    counts["总数"] = sum(counts.values())
+    return {key: max(0, minimum - counts[key]) for key, minimum in MINIMUMS.items()}
+
+
+def _final_labels(profile, target, sources):
+    """Apply the validated client subset in source rank order before groups and DNS."""
+    from extensions.node_dns import _replace_root_block
+    from extensions.surge_provider import POLICY_RE, SECTION_RE
+
+    if target == "clash":
+        doc = yaml.safe_load(profile)
+        key = "proxies" if "proxies" in doc else "Proxy"
+        rows = doc[key]
+        names = [n["name"] for n in rows]
+    else:
+        lines = profile.splitlines(keepends=True)
+        inside, slots, names = False, [], []
+        for i, line in enumerate(lines):
+            if heading := SECTION_RE.fullmatch(line.strip()):
+                inside = heading[1].strip().lower() == "proxy"
+            elif inside and (match := POLICY_RE.fullmatch(line.strip())):
+                names.append(match[1].strip())
+                slots.append(i)
+    present = set(names)
+    kept = [n for n in sources if n["name"] in present]
+    if len(names) != len(present) or len(kept) != len(names):
+        raise ValueError("转换后的节点与原始节点名称不一一对应")
+    labels = continuous_names(n["name"] for n in kept)
+    if names != list(labels.values()) or any(k != v for k, v in labels.items()):
+        if target == "clash":
+            by_name = dict(zip(names, rows, strict=True))
+            profile = _replace_root_block(profile, key, [dict(by_name[n], name=v) for n, v in labels.items()])
+        else:
+            by_name = {n: lines[i].split("=", 1)[1].rstrip("\r\n") for n, i in zip(names, slots, strict=True)}
+            for i, (n, v) in zip(slots, labels.items(), strict=True):
+                lines[i] = f"{v} ={by_name[n]}\n"
+            profile = "".join(lines)
+    return profile, [dict(n, name=labels[n["name"]]) for n in kept]
+
+
 def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access_token, *,
                      shared=None, geo_rename=True, list_only_profile=False,
                      ignore_default_filters=False, require_primary=False,
-                     recheck_rendered=False, recovered_names=frozenset(), cn_routes=None, arrivals=None):
+                     recheck_rendered=False, recovered_names=frozenset(), cn_routes=None, arrivals=None,
+                     check_capacity=False):
     """Keep one conversion path for the full workflow and upstream CLI."""
     from extensions.node_dns import clean_nodes, mappings
     if any(n.get("_relay_only") or n.get("dialer-proxy") for n in nodes):
@@ -65,6 +117,7 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
     # Conversion and validation are independent for each target. A broken
     # sing-box output must never prevent a valid Clash/Surge/V2Ray publication.
     failed_targets = {}
+    clients = {}
     for t in targets:
         target_name = t[2]
         filepath = os.path.join(DATA_BASE, t[1])
@@ -105,13 +158,17 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     audit += (f"，首测通过={stats['首测通过']}，复测通过={stats['复测通过']}，"
                               f"原参数恢复={stats['原参数恢复']}，本轮未收录={stats['本轮未收录']}")
                 if recheck_rendered:
-                    audit += (f"，其中补测收录={stats['补测收录']}，大陆出口另增={stats['大陆收录']}，"
+                    audit += (f"，其中补测收录={stats['补测收录']}，大陆首测收录={stats['大陆收录']}，"
                               f"其中专用源收录={stats['专用源收录']}")
                     audit += f"，FreeNodes 新增收录={stats['FreeNodes']}，AutoMerge 新增收录={stats['AutoMerge']}"
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as summary:
                         summary.write(f"\n- {audit}\n")
+                client_nodes = nodes
+                if recheck_rendered:
+                    profile, client_nodes = _final_labels(profile, target_name, nodes)
+                clients[target_name] = client_nodes
                 updated = apply_profile_layout(profile, target_name)
                 if target_name == 'clash':
                     document = yaml.safe_load(updated)
@@ -125,13 +182,13 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     from external_rule_sets import externalize_surge
                     updated = externalize_surge(updated)
                     from extensions.node_dns import apply_surge_profile
-                    updated = apply_surge_profile(updated, nodes)
+                    updated = apply_surge_profile(updated, client_nodes)
                     from extensions.node_dns import log_profile
-                    log_profile("Surge", updated, nodes, logger.info)
+                    log_profile("Surge", updated, client_nodes, logger.info)
                 elif target_name == 'clash':
                     from extensions.node_dns import apply_clash_profile, log_profile
-                    updated = apply_clash_profile(updated, nodes)
-                    log_profile("Clash", updated, nodes, logger.info)
+                    updated = apply_clash_profile(updated, client_nodes)
+                    log_profile("Clash", updated, client_nodes, logger.info)
                 with open(filepath, "w", encoding="utf-8") as rendered:
                     rendered.write(updated)
 
@@ -195,7 +252,7 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
             provider_content = proxy_lines_only(full_surge)
             module_path = os.path.join(DATA_BASE, 'surge-node-dns.sgmodule')
             with open(module_path, 'w', encoding='utf-8') as module_file:
-                module_file.write(surge_dns_module(full_surge, nodes))
+                module_file.write(surge_dns_module(full_surge, clients["surge"]))
             provider_path = os.path.join(DATA_BASE, 'surge-proxy.conf')
             with open(provider_path, 'w', encoding='utf-8') as provider_file:
                 provider_file.write(provider_content)
@@ -208,6 +265,13 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
             failed_targets['surge'] = 'Surge 外部节点列表生成失败'
             logger.warning('Surge 外部代理节点列表生成失败；本轮跳过 Surge 两份文件')
 
+    if check_capacity:
+        for client, file in (("clash", "clash.yaml"), ("surge", "surge.conf")):
+            kept = clients.get(client, []) if file in records else []
+            missing = shortages(n["name"] for n in kept)
+            if any(missing.values()):
+                Path(supplier).unlink(missing_ok=True)
+                raise SupplementNeeded(f"{client} 还缺 {missing}")
     if len(records) > 0:
         os.remove(supplier)
     else:

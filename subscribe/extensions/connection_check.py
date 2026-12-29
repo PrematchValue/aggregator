@@ -148,8 +148,8 @@ def _endpoint(node):
 
 
 def _report(rows):
-    columns = ("转换后", FIRST, RETRY, FAILED, UNMATCHED, RESTORED, OMITTED)
-    lines = ["### Clash 与 Smart 发布前复测（沿用各节点通过的路径）", "",
+    columns = ("转换后", "大陆已验证", FIRST, RETRY, FAILED, UNMATCHED, RESTORED, OMITTED)
+    lines = ["### Clash 与 Smart 发布前校验（大陆保留实测参数，直测节点复测）", "",
              "|协议|" + "|".join(columns) + "|", "|---|" + "---:|" * len(columns)]
     for key, counts in sorted(rows.items()):
         lines.append("|" + key + "|" + "|".join(str(counts[c]) for c in columns) + "|")
@@ -161,9 +161,7 @@ def _report(rows):
 
 
 def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes=None):
-    """Restore a unique, previously verified source only if it works now."""
-    from extensions import mainland
-
+    """Preserve exact mainland passes. Recheck direct candidates after conversion."""
     cn_routes = cn_routes or {}
     sources = defaultdict(list)
     endpoints = set()
@@ -174,30 +172,26 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes
         sources[(node["name"], node["type"], endpoint)].append(node)
     # Never send a probe to a new destination introduced during conversion.
     deadline = time.monotonic() + _LIMIT
-    cn_budget = mainland.FINAL_SECONDS
+    routed_sources = {}
 
     def probe(batch):
-        nonlocal deadline, cn_budget
-        direct, routed = [], []
+        direct = []
         results = [UNMATCHED] * len(batch)
         for i, node in enumerate(batch):
             endpoint = _endpoint(node)
-            if node["name"] in cn_routes:
-                if len(sources.get((node["name"], node["type"], endpoint), ())) == 1:
-                    routed.append(i)
+            name = node["name"]
+            if name in cn_routes:
+                matches = sources.get((name, node["type"], endpoint), ())
+                if len(matches) == 1:
+                    # Use exactly the settings that passed the relay test in this run.
+                    # A second probe through a now-stale hop would veto a proven success.
+                    routed_sources[name] = matches[0]
+                    results[i] = "大陆已验证"
             elif endpoint in endpoints:
                 direct.append(i)
         if direct:
             checked = _probe([batch[i] for i in direct], deadline, recovered_names=recovered_names)
             for i, result in zip(direct, checked, strict=True):
-                results[i] = result
-        if routed:
-            start = time.monotonic()
-            checked = mainland.recheck([batch[i] for i in routed], cn_routes, start + cn_budget)
-            spent = time.monotonic() - start
-            cn_budget -= spent
-            deadline += spent
-            for i, result in zip(routed, checked, strict=True):
                 results[i] = result
         return results
 
@@ -221,7 +215,11 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes
                 if result in (FIRST, RETRY)}
     kept = []
     for i, node in enumerate(rendered):
-        if results[i] in (FIRST, RETRY):
+        if results[i] == "大陆已验证":
+            source = routed_sources[node["name"]]
+            kept.append(source)
+            stats["大陆原参数还原"] += int(source != node)
+        elif results[i] in (FIRST, RETRY):
             kept.append(node)
         elif i in restored:
             kept.append(restored[i])

@@ -76,13 +76,12 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIsNone(cn._confirm(0, None, 0))
             request.assert_not_called()
 
-    def test_hint_only_for_order_and_dedup_by_fastest_same_egress(self):
+    def test_hint_only_for_order_and_distinct_entrances_sharing_an_exit(self):
         pool = [node(1), node(2, name="回国"), node(3, server="223.5.5.5")]
         self.assertEqual(cn._prioritize(pool), [pool[1], pool[2], pool[0]])
         with patch.object(cn, "_batch", return_value=[(None, 1), (CN, 4), (CN, 2)]):
             exits = cn.discover(pool, Counter())
-        self.assertEqual(len(exits), 1)
-        self.assertEqual(exits[0].node, pool[0])
+        self.assertEqual([r.node for r in exits], [pool[0], pool[2]])
 
     def test_only_relaxes_one_filter_on_full_discovery(self):
         with TemporaryDirectory() as tmp:
@@ -128,72 +127,113 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual("节点 1" in body, bool(count))
             self.assertIn("ok = trojan", body)
 
-    def test_no_relays_no_candidates_and_discovery_errors_keep_originals(self):
-        original = [node(0)]
+    def test_no_relays_deadline_and_discovery_errors_leave_targets_unmeasured(self):
+        originals = [node(0), node(2)]
         with patch.object(cn, "discover", return_value=[]) as find, patch.object(cn, "_batch") as batch:
-            self.assertEqual(cn.recover([], [], original)[:2], ([], {}))
+            self.assertEqual(cn.screen([], originals, 0).routes, {})
             find.assert_not_called()
-            self.assertEqual(cn.recover([], [node(2)], original)[:2], ([], {}))
+            result = cn.screen([], originals, INF)
+            self.assertEqual(result.routes, {})
+            self.assertEqual(result.stats["未测完"], 2)
+            self.assertFalse(result.exhausted)
             find.side_effect = TimeoutError()
-            self.assertEqual(cn.recover([], [node(2)], original)[:2], ([], {}))
+            self.assertEqual(cn.screen([], originals, INF).stats["首测异常"], 1)
             batch.assert_not_called()
-        self.assertEqual(original, [node(0)])
+        self.assertEqual(originals, [node(0), node(2)])
 
     def test_single_relay_no_self_and_uses_target_geography_without_mutation(self):
         source = node(1, sub="hidden", liveness=True)
         before = deepcopy(source)
         via = relay(1)
-        with patch.object(cn, "discover", return_value=[via]), \
-             patch.object(cn, "_batch", return_value=[(JP, 1)]) as batch:
-            nodes, routes, stats = cn.recover([], [via.node, source], [node(0, name="🇯🇵 日本 001")])
+        with patch.object(cn, "discover", return_value=[via]), patch.object(cn, "_batch", return_value=[(JP, 1)]) as batch:
+            selection = cn.screen([], [via.node, source], INF)
         self.assertEqual(batch.call_args.args[0], [(source, via)])
-        self.assertEqual(nodes, [node(1, name="🇯🇵 日本 002")])
-        self.assertEqual(routes, {"🇯🇵 日本 002": cn.Route(via, "JP")})
-        self.assertEqual(stats["新增"], 1)
+        self.assertEqual(selection.routes, {cn.node_identity(source): cn.Route(via, "JP", 1)})
+        self.assertEqual(selection.excluded, {cn.node_identity(via.node)})
         self.assertEqual(source, before)
 
-    def test_third_distinct_carrier_can_succeed_no_fourth_attempt(self):
-        hops = [relay(i) for i in range(1, 7)]
-        for at in (1, 2, 3, 4):
+    def test_first_pass_wins_including_last_of_many_entrances(self):
+        hops = [relay(i) for i in range(1, 16)]
+        for at in (1, 2, 3, 4, 9, 15):
             with patch.object(cn, "_batch", side_effect=[[(None, 1)]] * (at - 1) + [[(JP, 1)]]) as batch:
                 passed = cn._recover([node(1)], hops, Counter(), INF)
-            self.assertEqual(len(passed), int(at <= 3))
-            used = [c.args[0][0][1].exit for c in batch.call_args_list]
-            self.assertEqual(len(used), min(at, 3))
-            self.assertEqual(len({r.carrier for r in used}), len(used))
-            self.assertEqual(len({r.region for r in used}), len(used))
+            self.assertEqual(len(passed), 1)
+            used = [c.args[0][0][1] for c in batch.call_args_list]
+            self.assertEqual(len(set(used)), at)
+            self.assertEqual(len(used), at)
+            self.assertEqual(len({r.exit.carrier for r in used}), min(at, 3))
 
-    def test_dead_relay_replaced_from_spares_and_active_limit(self):
-        hops = [relay(i) for i in range(1, 8)]
-        batches, attempts, stats = [], defaultdict(list), Counter()
+    def test_every_failed_target_tries_all_entrances_once_even_with_shared_exit(self):
+        hops = [cn.Relay(node(2000+i), CN, 1) for i in range(5)] + [relay(i) for i in range(6, 25)]
+        inputs = [node(i) for i in range(9)]
+        seen = defaultdict(list)
+        sizes = []
+        def check(entries, deadline):
+            sizes.append(Counter(hop.exit.ip for n, hop in entries))
+            for n, hop in entries:
+                seen[n["name"]].append(hop)
+            return [(None, 1)] * len(entries)
+        with patch.object(cn, "discover", return_value=hops), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([], inputs, INF)
+        self.assertEqual(len(result.exhausted), len(inputs))
+        self.assertEqual(result.stats["链路尝试"], len(hops)*len(inputs))
+        self.assertEqual(result.stats["未测完"], 0)
+        for n in inputs:
+            self.assertCountEqual(seen[n["name"]], hops)
+        self.assertTrue(all(max(size.values()) <= cn.PER_EXIT for size in sizes))
 
+    def test_entrance_health_retry_and_removal(self):
+        hops = [relay(i) for i in range(1, 4)]
+        attempts, stats = defaultdict(list), Counter()
+        calls = []
         def check(entries, deadline):
             if entries[0][1] is None:
-                return [(None if n == hops[0].node else next(h.exit for h in hops if h.node == n), 1)
-                        for n, _ in entries]
-            batches.append({r for _, r in entries})
-            for n, r in entries:
-                attempts[n["name"]].append(r)
-            return [(None if r == hops[0] else JP, 1) for _, r in entries]
-
-        with patch.object(cn, "_batch", side_effect=check):
+                calls.append(len(entries))
+                return [(None if n == hops[0].node or len(calls)==1 else
+                         next(h.exit for h in hops if h.node == n), 1) for n, _ in entries]
+            for n, h in entries:
+                attempts[n["name"]].append(h)
+            return [(None if h in hops[:2] and not calls else JP, 1) for _, h in entries]
+        with patch.object(cn, "_batch", side_effect=check), patch.object(cn, "HEALTH_FAILURES", 2):
             passed = cn._recover([node(i) for i in range(40)], hops, stats, INF)
-        self.assertTrue(all(len(batch) <= 6 for batch in batches))
-        self.assertIn(hops[6], set.union(*batches))
-        self.assertNotIn(hops[0], set.union(*batches[1:]))
+        self.assertEqual(calls, [2, 2])
+        self.assertEqual(stats["二次确认恢复"], 1)
         self.assertEqual(stats["失效退出"], 1)
         self.assertEqual(len(passed), 40)
-        self.assertTrue(all(len(set(r)) == len(r) <= 3 for r in attempts.values()))
+        self.assertTrue(all(len(set(r)) == len(r) for r in attempts.values()))
 
-    def test_expired_budget_and_partial_local_failure(self):
+    def test_pool_outage_replenishes_without_repeating_winners(self):
+        first, backup = relay(1, _relay_only=True), relay(2, _relay_only=True)
+        nodes = [node(i) for i in range(4)]
+        seen = []
+        def test(entries, deadline):
+            if entries[0][1] is None:
+                return [(None, 1)]
+            seen.extend((n["name"], hop) for n, hop in entries)
+            return [(JP if hop is backup or n == nodes[0] else None, 1) for n, hop in entries]
+        with patch.object(cn, "discover", side_effect=[[first], [backup]]) as lookup, \
+             patch.object(cn, "HEALTH_FAILURES", 1), patch.object(cn, "_batch", side_effect=test):
+            result = cn.screen([first.node, backup.node], nodes, INF)
+        self.assertEqual(lookup.call_args.args[0], [backup.node])
+        self.assertEqual(len(result.routes), 4)
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertNotIn((nodes[0]["name"], backup), seen)
+        self.assertEqual(result.stats["实际首测节点"], 4)
+        self.assertEqual(result.stats["未测完"], 0)
+        self.assertEqual(result.stats["补入新入口"], 1)
+        self.assertFalse(result.exhausted)
+
+    def test_expiry_and_local_batch_error_never_erase_passed_or_charge_incomplete(self):
         with patch.object(cn, "_batch") as batch:
             self.assertEqual(cn._recover([node(1)], [relay(1)], Counter(), 0), [])
             batch.assert_not_called()
-        with patch.object(cn, "_batch", side_effect=RuntimeError("do-not-log")), \
+        with patch.object(cn, "_batch", side_effect=[[(JP, 1), (None, 0)], RuntimeError("not logged")]), \
              patch.object(cn, "discover", return_value=[relay(1)]):
-            returned = cn.recover([], [node(1)], [node(2)])
-        self.assertEqual(returned[:2], ([], {}))
-        self.assertEqual(returned[2]["复测异常跳过"], 1)
+            result = cn.screen([], [node(i) for i in range(5)], INF)
+        self.assertEqual(len(result.routes), 1)
+        self.assertFalse(result.exhausted)
+        self.assertEqual(result.stats["批次中断"], 1)
+        self.assertEqual(result.stats["未测完"], 4)
 
     def test_204_and_distinct_exit_both_required(self):
         hop = relay(1)
@@ -210,23 +250,21 @@ class RecoveryTests(unittest.TestCase):
         direct, extra = node(1), node(2)
         hop = relay(1)
         routes = {extra["name"]: cn.Route(hop, "JP")}
-        for result in ([[(None, 1)]], [[(hop.exit, 1)], [(CN, 1)]], RuntimeError()):
-            with patch.object(live, "_probe", return_value=[live.FIRST]) as ordinary, \
-                 patch.object(cn, "_batch", side_effect=result):
-                kept = live.recheck([direct, extra], [direct, extra], Counter(), cn_routes=routes)
-                self.assertEqual(kept, [direct])
-                self.assertEqual(ordinary.call_args.args[0], [direct])
-        with patch.object(live, "_probe", return_value=[live.FIRST]), patch.object(cn, "_batch") as batch:
+        with patch.object(live, "_probe", return_value=[live.FIRST]) as ordinary, patch.object(cn, "_batch") as batch:
+            kept = live.recheck([direct, extra], [direct, extra], Counter(), cn_routes=routes)
+            self.assertEqual(kept, [direct, extra])
+            self.assertEqual(ordinary.call_args.args[0], [direct])
             changed = dict(extra, server=direct["server"])
             self.assertEqual(live.recheck([direct, changed], [direct, extra], Counter(), cn_routes=routes), [direct])
             batch.assert_not_called()
 
-    def test_original_parameter_recovery_reuses_same_route(self):
+    def test_already_verified_parameters_survive_a_later_relay_outage(self):
         extra, hop = node(1), relay(1)
         routes = {extra["name"]: cn.Route(hop, "JP")}
-        with patch.object(live, "_probe") as ordinary, patch.object(cn, "_batch", side_effect=[
-                [(hop.exit, 1)], [(None, 1)], [(hop.exit, 1)], [(JP, 1)]]) as batch:
-            kept = live.recheck([dict(extra, password="changed")], [extra], Counter(), cn_routes=routes)
+        with patch.object(live, "_probe") as ordinary, patch.object(cn, "_batch") as batch:
+            stats = Counter()
+            kept = live.recheck([dict(extra, password="changed")], [extra], stats, cn_routes=routes)
         self.assertEqual(kept, [extra])
+        self.assertEqual(stats["大陆原参数还原"], 1)
         ordinary.assert_not_called()
-        self.assertEqual(batch.call_args_list[-1].args[0], [(extra, hop)])
+        batch.assert_not_called()

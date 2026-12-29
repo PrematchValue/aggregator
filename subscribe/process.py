@@ -166,6 +166,7 @@ def aggregate(args: argparse.Namespace) -> None:
     refresh = getattr(args, "refresh", False)
     if refresh and (args.mode != 0 or args.check or args.skip_alive_check or not os.path.isfile(server)):
         raise ValueError("Refresh 必须使用本地完整配置、模式 0 和连通性检测")
+    started = time.monotonic()
     process_config = load_configs(
         url=server,
         only_check=args.check,
@@ -178,7 +179,7 @@ def aggregate(args: argparse.Namespace) -> None:
     session = None
     if refresh:
         from extensions.full_refresh import FullRefresh
-        session = FullRefresh(process_config, args.num, display)
+        session = FullRefresh(process_config, args.num, display, started=started)
 
     pushtool = push.get_instance(process_config.storage)
 
@@ -230,33 +231,33 @@ def aggregate(args: argparse.Namespace) -> None:
         proxies = list(itertools.chain.from_iterable(arrays))
         if session:
             proxies = session.prepare(proxies, tasks, datasets)
-        if len(proxies) == 0:
+        if not proxies:
             logger.error(f"exit because cannot fetch any proxy node, group=[{k}]")
             continue
 
-        workspace = os.path.join(PATH, "clash")
-        filename = "config.yaml"
         starttime = time.time()
-        failed = [] if session else None
-        nochecks = pipeline.check_alive_proxies(
-            proxies=proxies,
-            clash_bin=clash_bin,
-            workspace=workspace,
-            filename=filename,
-            timeout=args.timeout,
-            test_url=args.url,
-            delay=process_config.delay,
-            num_threads=args.num,
-            display=display,
-            skip=args.skip_alive_check,
-            group=k,
-            failed=failed,
-        )
+
+        def direct_check(candidates, failed=None):
+            return pipeline.check_alive_proxies(
+                proxies=candidates,
+                clash_bin=clash_bin,
+                workspace=os.path.join(PATH, "clash"),
+                filename="config.yaml",
+                timeout=args.timeout,
+                test_url=args.url,
+                delay=process_config.delay,
+                num_threads=args.num,
+                display=display,
+                skip=args.skip_alive_check,
+                group=k,
+                failed=failed,
+            )
 
         if session:
-            session.publish(nochecks, subconverter_bin, failed=failed)
+            session.run(proxies, subconverter_bin, direct_check)
             return
 
+        nochecks = direct_check(proxies)
         for item in nochecks:
             item.pop("sub", "")
 

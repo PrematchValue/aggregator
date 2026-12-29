@@ -59,10 +59,10 @@ class FeedTests(unittest.TestCase):
             self.assertIsNone(factory.call_args.args[0].redirect_request())
             self.assertEqual(conn.open.call_args.args[0].host, "raw.githubusercontent.com")
             self.assertEqual(conn.open.return_value.__exit__.call_count, 2)
-            self.assertEqual(conn.open.call_count, 2 + len(feeds.FEEDS))
+            self.assertEqual(conn.open.call_count, 2 + 2 * len(feeds.FEEDS))
 
     def test_diverse_rotating_selection_and_project_level_agreement(self):
-        data = {"one": "\n".join(f"8.8.8.{i}:80" for i in range(1, 200)), "two": "8.8.8.1:80\n9.9.9.9:80",
+        data = {"one": "\n".join(f"8.8.{8 + i//250}.{i%250}:80" for i in range(1, 600)), "two": "8.8.8.1:80\n9.9.9.9:80",
                 "other": "http://8.8.8.1:80\nsocks5://8.8.8.1:81\nhttp://1.1.1.1:81"}
         files = (("A", "one", "http"), ("A", "two", "http"), ("B", "other", "uri"),
                  ("malformed", "other", "json"))
@@ -96,13 +96,14 @@ class RelayBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish_profiles([forbidden], {}, "", "", "", "")
 
-    def test_dedicated_first_with_independent_timeout_and_ip_deduplication(self):
+    def test_dedicated_first_with_independent_timeout_and_shared_exit(self):
         stats = Counter()
         with patch.object(cn, "_batch", side_effect=[[(EGRESS, 1)], [(EGRESS, 3)]]) as batch:
             relays = cn.discover([OTHER, HOP], stats)
-        self.assertEqual([r.node for r in relays], [HOP])
+        self.assertEqual([r.node for r in relays], [HOP, OTHER])
         self.assertEqual(batch.call_args_list[0].args[0], [(HOP, None)])
-        self.assertGreater(batch.call_args_list[1].args[1], batch.call_args_list[0].args[1])
+        delta = batch.call_args_list[0].args[1] - batch.call_args_list[1].args[1]
+        self.assertAlmostEqual(delta, cn.SOURCE_SECONDS - cn.DISCOVERY_SECONDS, delta=2)
         self.assertEqual(stats["专用源独立出口"], 1)
         self.assertEqual(stats["已查出口"], 2)
 

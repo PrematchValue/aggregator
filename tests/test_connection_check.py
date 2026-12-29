@@ -106,7 +106,7 @@ class RecheckTests(unittest.TestCase):
             self.assertNotIn(bad["name"], output)
             self.assertNotIn(missing["name"], output)
         report = self.summary.read_text()
-        self.assertIn("|vmess|2|1|0|1|0|1|0|", report)
+        self.assertIn("|vmess|2|0|1|0|1|0|1|0|", report)
         for private in ("fixture", "example", "日本", "uuid"):
             self.assertNotIn(private, report)
 

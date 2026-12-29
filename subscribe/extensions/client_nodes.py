@@ -190,10 +190,22 @@ def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:
     raise ValueError("无节点通过 Mihomo 配置检查")
 
 
+class _ConvertedLoader(yaml.SafeLoader):
+    """Treat unquoted SNI 'off' emitted by SubConverter as a string only in SNI fields."""
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            for index, (key, value) in enumerate(node.value):
+                if (isinstance(key, yaml.ScalarNode) and key.value in ("sni", "servername")
+                        and isinstance(value, yaml.ScalarNode) and value.tag == "tag:yaml.org,2002:bool"
+                        and value.value.lower() == "off"):
+                    node.value[index] = (key, yaml.ScalarNode("tag:yaml.org,2002:str", value.value))
+        return super().construct_mapping(node, deep=deep)
+
+
 def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset(),
                 cn_routes=None, arrivals=None) -> str:
     """Prune before policy generation. Smart inherits this exact same checked proxy block."""
-    doc = yaml.safe_load(profile)
+    doc = yaml.load(profile, Loader=_ConvertedLoader)
     if not isinstance(doc, dict) or ("proxies" in doc) == ("Proxy" in doc):
         raise ValueError("Clash 节点列表无效")
     key = "proxies" if "proxies" in doc else "Proxy"
@@ -207,12 +219,12 @@ def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=
     if verified is not None:
         from extensions.connection_check import recheck
         kept = recheck(kept, verified, stats, recovered_names=recovered_names, cn_routes=cn_routes)
-        if stats["原参数恢复"]:
+        if stats["原参数恢复"] or stats["大陆原参数还原"]:
             kept = core_filter(kept, stats)
     stats["保留"] = len(kept)
     if arrivals:
         stats.update(arrivals[n["name"]] for n in kept if n.get("name") in arrivals)
-    if kept == original:
+    if kept == original and yaml.safe_load(profile) == doc:
         return profile
     result = _replace_root_block(profile, key, kept)
     if yaml.safe_load(result) != {**doc, key: kept}:

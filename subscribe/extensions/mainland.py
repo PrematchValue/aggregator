@@ -1,4 +1,4 @@
-"""Optional second vantage point for Refresh. No relay configuration is persisted."""
+"""Test eligible targets through confirmed mainland entrances before the GitHub fallback."""
 from __future__ import annotations
 
 import http.client
@@ -7,22 +7,22 @@ import re
 import ssl
 import tempfile
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from extensions import connection_check as live
 from extensions.client_nodes import candidate_probes, core_binary
-from extensions.geo_labels import label_groups
 from extensions.node_dns import host_name, public_ip
 from extensions.verified_nodes import node_identity
 from logger import logger
 
-MAX_ACTIVE = 6
-MAX_PATHS = 3
-SOURCE_SECONDS = 90
-DISCOVERY_SECONDS, RECOVERY_SECONDS, FINAL_SECONDS = 240, 720, 240
+# These are concurrency and wall-clock budgets, never per-target path limits.
+BATCH_SIZE = 32
+PER_EXIT = 2
+SOURCE_SECONDS, DISCOVERY_SECONDS = 360, 150
+HEALTH_SECONDS, HEALTH_FAILURES = 180, 10
 SERVICES = (("api.ip.sb", "/geoip"), ("ipwho.is", "/"), ("ipinfo.io", "/json"))
 HINT = re.compile(r"回国|大陆|中国|国内|电信|联通|移动|北京|上海|广东|广州|深圳|江苏|浙江|杭州|"
                   r"🇨🇳|(?:^|[^a-z])(?:cn|china|mainland|chinanet|unicom|cmnet)(?:$|[^a-z])", re.I)
@@ -43,7 +43,7 @@ class Exit:
     region: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Relay:
     node: dict = field(repr=False, compare=False)
     exit: Exit
@@ -55,6 +55,7 @@ class Relay:
 class Route:
     relay: Relay
     country: str
+    seconds: float = 0.0
 
 
 def _eligible(node, *, target=False):
@@ -155,12 +156,12 @@ def _batch(entries, deadline):
     for probe, (_, relay) in zip(probes, entries, strict=True):
         probe.pop("dialer-proxy", None)
         if relay:
-            if relay.exit.ip not in hops:
+            if relay not in hops:
                 hop = candidate_probes([relay.node])[0]
                 hop.pop("dialer-proxy", None)
                 hop["name"] = f"cn-hop-{len(hops)}"
-                hops[relay.exit.ip] = hop
-            probe["dialer-proxy"] = hops[relay.exit.ip]["name"]
+                hops[relay] = hop
+            probe["dialer-proxy"] = hops[relay]["name"]
 
     context = ssl.create_default_context()
 
@@ -178,7 +179,7 @@ def _batch(entries, deadline):
     with tempfile.TemporaryDirectory(prefix="cn-recheck-") as tmp:
         folder = Path(tmp)
         with live.listeners(probes, folder, core_binary(folder), hops=hops.values()) as (ports, proc):
-            with ThreadPoolExecutor(max_workers=12 if not hops else min(12, 2 * len(hops))) as pool:
+            with ThreadPoolExecutor(max_workers=min(BATCH_SIZE if hops else 16, len(entries))) as pool:
                 results = list(pool.map(check, zip(ports, entries, strict=True)))
             if proc.poll() is not None:
                 raise RuntimeError("临时复测内核已退出")
@@ -212,188 +213,204 @@ def _prioritize(nodes):
     return hinted + other
 
 
-def discover(pool, stats):
-    # Time spent on a slow external feed must not eat the original discovery budget.
+def discover(pool, stats, *, deadline=float("inf")):
+    """Retain distinct entrances, even when two of them share an outbound IP."""
     dedicated = [n for n in pool if n.get("_relay_only") and _eligible(n)]
     ordinary = _prioritize([n for n in pool if not n.get("_relay_only")])
-    unique = {}
+    seen, relays = set(), []
     stats["候选总数"] = len(dedicated) + len(ordinary)
-    stats["专用源已查"] = 0
     for candidates, budget in ((dedicated, SOURCE_SECONDS), (ordinary, DISCOVERY_SECONDS)):
-        deadline = time.monotonic() + budget
+        end = min(deadline, time.monotonic() + budget)
         for start in range(0, len(candidates), 48):
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= end:
                 break
-            if len(unique) >= 12 and len({r.exit.carrier for r in unique.values()} - {""}) >= 3:
-                break
-            batch = candidates[start:start + 48]
+            batch = []
+            for node in candidates[start:start + 48]:
+                key = node_identity(node)
+                if key not in seen:
+                    seen.add(key)
+                    batch.append(node)
+            if not batch:
+                continue
             try:
-                results = _batch([(node, None) for node in batch], deadline)
+                results = _batch([(node, None) for node in batch], end)
             except Exception as exc:
-                logger.warning("跳过异常出口批次（%s），保留已确认结果", type(exc).__name__)
+                logger.warning("跳过异常入口批次（%s），继续其他批次", type(exc).__name__)
                 stats["异常出口批次"] += 1
-                break
+                continue
             for node, (info, seconds) in zip(batch, results, strict=True):
                 stats["已查出口"] += int(bool(seconds))
                 if node.get("_relay_only") and seconds:
                     stats["专用源已查"] += 1
                 if info and info.country == "CN":
-                    stats["双重确认大陆"] += 1
-                    if info.ip not in unique or seconds < unique[info.ip].seconds:
-                        unique[info.ip] = Relay(node, info, seconds)
-    stats["专用源独立出口"] = sum(bool(r.node.get("_relay_only")) for r in unique.values())
+                    relays.append(Relay(node, info, seconds))
+    stats["专用源独立出口"] = len({r.exit.ip for r in relays if r.node.get("_relay_only")})
     stats["未查出口"] = stats["候选总数"] - stats["已查出口"]
-    return list(unique.values())
+    return sorted(relays, key=lambda r: r.seconds)
 
 
-def _pick(relays, used, load):
-    """Prefer new carriers, then provinces, with a balanced load and fast stable exits."""
-    carriers = {r.exit.carrier for r in used}
-    regions = {r.exit.region for r in used}
-
-    def rank(r):
-        e = r.exit
-        return (not e.carrier or e.carrier in carriers, not e.region or e.region in regions,
-                load[e.ip], r.seconds)
-    return min(relays, key=rank)
+@dataclass
+class Selection:
+    # Only the verified targets enter the converter. All route metadata stays in memory.
+    routes: dict[str, Route] = field(default_factory=dict)
+    excluded: set[str] = field(default_factory=set)
+    exhausted: set[str] = field(default_factory=set)
+    stats: Counter = field(default_factory=Counter)
 
 
-def _recover(targets, relays, stats, deadline):
-    active, spare = [], list(relays)
-    pending = deque((node, []) for node in targets)
+def _health(check, deadline, stats):
+    """One short-lived network failure must not permanently evict an entrance."""
+    pending = list(check)
+    for attempt in range(2):
+        if not pending or time.monotonic() >= deadline:
+            break
+        results = _batch([(r.node, None) for r in pending], deadline)
+        failed = [r for r, (info, _) in zip(pending, results, strict=True)
+                  if not info or info.country != "CN" or info.ip != r.exit.ip]
+        if attempt:
+            stats["二次确认恢复"] += len(pending) - len(failed)
+        pending = failed
+    return set(pending)
+
+
+def _recover(targets, relays, stats, deadline, *, exhausted=None, attempted=None):
+    """Round-robin across targets. A failure uses one entrance, a success finishes the target."""
+    active = list(relays)
+    attempted = attempted if attempted is not None else set()
+    pending = deque((n, set()) for n in targets)
     load, failures = Counter(), Counter()
+    confirmed = {r: r.confirmed for r in active}
     passed = []
-    confirmed = {r: r.confirmed for r in relays}
-    while pending and (active or spare) and time.monotonic() < deadline:
-        while spare and len(active) < MAX_ACTIVE:
-            relay = _pick(spare, active, load)
-            active.append(relay)
-            spare.remove(relay)
-        # Discovery can take minutes. Check older or persistently failing
-        # exits independently, without asking any mainland hop to reach Google.
-        check = [r for r in active if failures[r] >= 4 or time.monotonic() - confirmed[r] > 90]
-        if check:
-            health = _batch([(r.node, None) for r in check], deadline)
-            for relay, (info, _) in zip(check, health, strict=True):
+    batches = 0
+    while pending and active and time.monotonic() < deadline:
+        now = time.monotonic()
+        stale = [r for r in active if failures[r] >= HEALTH_FAILURES or now - confirmed[r] >= HEALTH_SECONDS]
+        if stale:
+            try:
+                invalid = _health(stale, deadline, stats)
+            except Exception as exc:
+                logger.warning("入口健康检查中断（%s），保留已验证结果", type(exc).__name__)
+                stats["健康检查中断"] += 1
+                break
+            active = [r for r in active if r not in invalid]
+            stats["失效退出"] += len(invalid)
+            for relay in stale:
                 confirmed[relay] = time.monotonic()
-                if not info or info.ip != relay.exit.ip or info.country != "CN":
-                    active.remove(relay)
-                    stats["失效退出"] += 1
-                elif failures[relay] >= 4 and spare:
-                    active.remove(relay)
-                    spare.append(relay)
-                    stats["备用轮换"] += 1
                 failures[relay] = 0
-            continue
-        entries, attempted = [], []
-        assigned = Counter()
+            if not active or time.monotonic() >= deadline:
+                break
+
+        entries, attempts, assigned = [], [], Counter()
+        capacity = min(BATCH_SIZE, PER_EXIT * len({r.exit.ip for r in active}))
         for _ in range(len(pending)):
-            if len(entries) >= 4 * len(active):
+            if len(entries) >= capacity:
                 break
             node, used = pending.popleft()
-            choices = [r for r in active if r not in used and live._endpoint(node) != live._endpoint(r.node)]
-            available = [r for r in choices if assigned[r.exit.ip] < 4]
-            if available:
-                relay = (_pick(available, used, load) if used else
-                         min(available, key=lambda r: (load[r.exit.ip], r.seconds)))
-                entries.append((node, relay))
-                attempted.append(used)
-                assigned[relay.exit.ip] += 1
-                load[relay.exit.ip] += 1
-            elif choices:
+            choices = [r for r in active if r not in used and live._endpoint(r.node) != live._endpoint(node)]
+            if not choices:
+                continue
+            available = [r for r in choices if assigned[r.exit.ip] < PER_EXIT]
+            if not available:
                 pending.append((node, used))
+                continue
+            carriers = {r.exit.carrier for r in used}
+            regions = {r.exit.region for r in used}
+            ips = {r.exit.ip for r in used}
+
+            def priority(r):
+                e = r.exit
+                return (e.ip in ips, bool(used) and (not e.carrier or e.carrier in carriers),
+                        bool(used) and (not e.region or e.region in regions),
+                        assigned[e.ip], load[r], failures[r], r.seconds)
+
+            relay = min(available, key=priority)
+            entries.append((node, relay))
+            attempts.append(used)
+            assigned[relay.exit.ip] += 1
         if not entries:
             break
-        results = _batch(entries, deadline)
-        for (node, relay), used, (info, seconds) in zip(entries, attempted, results, strict=True):
+        try:
+            results = _batch(entries, deadline)
+        except Exception as exc:
+            # A broken local core or listener is not a negative observation.
+            logger.warning("本地链路测试中断（%s），已通过的节点继续发布", type(exc).__name__)
+            stats["批次中断"] += 1
+            break
+        batches += 1
+        for (node, relay), used, (info, seconds) in zip(entries, attempts, results, strict=True):
             if not seconds:
                 continue
+            load[relay] += 1
             stats["链路尝试"] += 1
             if not used:
-                stats["实际复测节点"] += 1
-                stats["复测 " + node["type"]] += 1
-            if info:
+                attempted.add(node_identity(node))
+                stats["实际首测节点"] = len(attempted)
+            if info and info.country != "CN" and info.ip != relay.exit.ip:
                 failures[relay] = 0
-                passed.append((node, Route(relay, info.country)))
-                stats["通过 " + node["type"]] += 1
+                passed.append((node, Route(relay, info.country, seconds)))
+                stats["换入口后通过"] += int(bool(used))
             else:
                 failures[relay] += 1
-                if len(used) + 1 < MAX_PATHS:
-                    pending.append((node, [*used, relay]))
-    stats["启用过的出口"] = len(load)
-    stats["成功转发的出口"] = len({r.relay for _, r in passed})
-    stats["未完成首条路径"] = len(targets) - stats["实际复测节点"]
+                used.add(relay)
+                if len(used) == len(relays):
+                    if exhausted is not None:
+                        exhausted.add(node_identity(node))
+                elif any(r not in used for r in active):
+                    pending.append((node, used))
+        if batches % 20 == 0:
+            logger.info("大陆首测：已测 %d/%d，已通 %d，入口可用 %d，累计链路 %d",
+                        stats["实际首测节点"], len(targets), len(passed), len(active), stats["链路尝试"])
+    stats["启用过的入口"] += len(load)
+    stats["成功转发的入口"] += len({route.relay for _, route in passed})
     return passed
 
 
-def recover(pool, remaining, existing, *, sample=(), confirmed=None):
-    """Recover only explicit failures. Return clean targets and a separate in-memory route table."""
-    stats = Counter({"两轮未通过": len(remaining), "大陆独立出口": 0, "实际复测节点": 0,
-                     "新增": 0, "其中专用源找回": 0})
+def screen(pool, candidates, deadline):
+    """Use all confirmed entrances, with no per-node limit and no premature sufficiency cutoff."""
+    selection = Selection()
+    stats = selection.stats
+    stats.update(dict.fromkeys(("大陆入口", "大陆独立出口", "实际首测节点", "链路尝试", "启用过的入口",
+                               "成功转发的入口", "换入口后通过", "失效退出", "二次确认恢复", "补入新入口"), 0))
+    stats["候选节点"] = len(candidates)
+    if time.monotonic() >= deadline:
+        stats["时间不足未测"] = len(candidates)
+        return selection
     try:
-        targets = [n for n in remaining if _eligible(n, target=True)]
-        stats["可安全复测"] = len(targets)
-        if not targets and not sample:
-            return [], {}, stats
-        relays = discover(pool, stats)
-        stats["大陆独立出口"] = len(relays)
-        stats["最多同时使用"] = min(len(relays), MAX_ACTIVE)
-        stats["备用出口"] = max(0, len(relays) - MAX_ACTIVE)
+        relays = discover(pool, stats, deadline=deadline)
+        selection.excluded = {node_identity(r.node) for r in relays}
+        targets = [n for n in candidates if node_identity(n) not in selection.excluded and _eligible(n, target=True)]
+        stats["可经大陆测试"] = len(targets)
+        attempted = set()
+        if relays and targets:
+            passed = _recover(targets, relays, stats, deadline, exhausted=selection.exhausted, attempted=attempted)
+            selection.routes = {node_identity(n): route for n, route in passed}
+            # If the original pool went offline, revalidate previously unavailable
+            # dedicated entries once. Never repeat a winning target or a tried pair.
+            if stats["失效退出"] == len(relays) and time.monotonic() < deadline:
+                pending = [n for n in targets if node_identity(n) not in selection.routes]
+                reserve = [n for n in pool if n.get("_relay_only") and node_identity(n) not in selection.excluded]
+                if pending and reserve:
+                    audit = Counter()
+                    fresh = discover(reserve, audit, deadline=deadline)
+                    stats["备用入口复核"] = audit["已查出口"]
+                    stats["补入新入口"] = len(fresh)
+                    if fresh:
+                        relays.extend(fresh)
+                        selection.excluded.update(node_identity(r.node) for r in fresh)
+                        exhausted = set()
+                        more = _recover(pending, fresh, stats, deadline, exhausted=exhausted, attempted=attempted)
+                        selection.routes.update({node_identity(n): route for n, route in more})
+                        selection.exhausted.intersection_update(exhausted)
+        stats["大陆入口"] = len(relays)
+        stats["大陆独立出口"] = len({r.exit.ip for r in relays})
         for name, _ in CARRIERS:
-            stats["独立出口 " + name] = sum(r.exit.carrier == name for r in relays)
-        if not relays:
-            return [], {}, stats
-        relay_servers = {live._endpoint(r.node) for r in relays}
-        targets = [n for n in targets if live._endpoint(n) not in relay_servers]
-        passed = _recover(targets, relays, stats, time.monotonic() + RECOVERY_SECONDS)
-        grouped, routes = defaultdict(list), {}
-        for node, route in passed:
-            grouped[route.country].append(node)
-            routes[node_identity(node)] = route
-        additions = label_groups(grouped, existing)
-        by_name = {node["name"]: routes[node_identity(node)] for node in additions}
-        stats["新增"] = len(additions)
-        stats["其中专用源找回"] = sum(bool(route.relay.node.get("_relay_only")) for route in by_name.values())
-        # An optional small sample of already-live public endpoints is evidence only.
-        # It never replaces successful nodes or consumes the recovery budget.
-        if sample and confirmed is not None:
-            try:
-                candidates = [n for n in sample if _eligible(n, target=True)
-                              and live._endpoint(n) not in relay_servers][:12]
-                audit = Counter()
-                checked = _recover(candidates, relays, audit, time.monotonic() + 45)
-                confirmed.update(node_identity(n) for n, _ in checked)
-                stats["已通节点大陆抽测"] = audit["实际复测节点"]
-                stats["抽测通过"] = len(checked)
-            except Exception:
-                stats["抽测异常跳过"] = 1
-        return additions, by_name, stats
+            stats["独立出口 " + name] = len({r.exit.ip for r in relays if r.exit.carrier == name})
     except Exception as exc:
-        logger.warning("大陆出口复测跳过（%s），保留原流程结果", type(exc).__name__)
-        stats["复测异常跳过"] = 1
-        return [], {}, stats
-
-
-def recheck(nodes, routes, deadline):
-    """After conversion require the same hop, same final country and a fresh TLS 204."""
-    results = [live.FAILED] * len(nodes)
-    try:
-        for start in range(0, len(nodes), 24):
-            if time.monotonic() >= deadline:
-                break
-            batch = nodes[start:start + 24]
-            hops = [routes[node["name"]].relay for node in batch]
-            distinct = list(dict.fromkeys(hops))
-            health = _batch([(r.node, None) for r in distinct], deadline)
-            valid = {r for r, (info, _) in zip(distinct, health, strict=True)
-                     if info and info.country == "CN" and info.ip == r.exit.ip}
-            indices = [i for i, n in enumerate(batch) if hops[i] in valid and _eligible(n, target=True)]
-            if not indices:
-                continue
-            checked = _batch([(batch[i], hops[i]) for i in indices], deadline)
-            for i, (info, _) in zip(indices, checked, strict=True):
-                if info and info.country == routes[batch[i]["name"]].country:
-                    results[start + i] = live.FIRST
-    except Exception as exc:
-        logger.warning("大陆新增节点发布前复测中止（%s），其余订阅检查继续", type(exc).__name__)
-    return results
+        logger.warning("大陆首测异常（%s），继续 GitHub 检测", type(exc).__name__)
+        stats["首测异常"] += 1
+    stats["大陆验证通过"] = len(selection.routes)
+    stats["其中专用源通过"] = sum(bool(r.relay.node.get("_relay_only")) for r in selection.routes.values())
+    stats["全部入口均未通"] = len(selection.exhausted)
+    stats["未测完"] = stats["可经大陆测试"] - len(selection.exhausted) - len(selection.routes)
+    stats["未完成首条路径"] = stats["可经大陆测试"] - stats["实际首测节点"]
+    return selection

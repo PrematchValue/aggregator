@@ -247,7 +247,7 @@ dns:
         collect=(ROOT/'subscribe/collect.py').read_text('utf-8') + (ROOT/'subscribe/extensions/profile_publish.py').read_text('utf-8')
         self.assertLess(collect.index('AGGREGATOR_CAPTURE_NODE_DNS'),collect.index('pipeline.execute_tasks(tasks)'))
         self.assertLess(collect.index('merge_candidates(proxies, previous)'),collect.index('clash.generate_config(workspace'))
-        for term in ('snapshot_content(nodes)','clean_nodes(nodes)','apply_clash_profile(updated, nodes)','apply_surge_profile(updated, nodes)'):
+        for term in ('snapshot_content(nodes)','clean_nodes(nodes)','apply_clash_profile(updated, client_nodes)','apply_surge_profile(updated, client_nodes)'):
             self.assertIn(term,collect)
         weekly=(ROOT/'.github/workflows/collect.yaml').read_text('utf-8')
         self.assertIn('subscribe/extensions',weekly);self.assertIn('tests/test_extension_dns.py',weekly)

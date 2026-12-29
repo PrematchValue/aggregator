@@ -4,9 +4,10 @@ from __future__ import annotations
 import os
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
+import clash
 import subconverter
 import utils
 from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
@@ -15,9 +16,9 @@ from discovery import collect_airport, parse_records
 from extensions import community, mainland, mainland_sources, quality
 from extensions.client_nodes import core_filter, normalize_nodes
 from extensions.connection_check import recover_failed
-from extensions.geo_labels import label_verified_nodes
+from extensions.geo_labels import label_groups, label_verified_nodes
 from extensions.node_dns import log_stage, mask_credentials
-from extensions.profile_publish import publish_profiles
+from extensions.profile_publish import SupplementNeeded, publish_profiles, shortages
 from extensions.subscription_history import SubscriptionHistory
 from extensions.verified_nodes import gist_files, merge_candidates, node_identity, nodes_from_files, snapshot_content
 from logger import logger
@@ -26,6 +27,8 @@ from urlvalidator import isurl
 GROUP = "refresh"
 ROOT = Path(__file__).resolve().parents[2]
 RECHECK_CUTOFF = 270 * 60
+# Reserve the last 75 minutes of the 330-minute job for direct checks, GEO and publication.
+MAINLAND_CUTOFF = 255 * 60
 
 
 def configure(pc: ProcessConfig) -> None:
@@ -71,8 +74,8 @@ def discover(threads: int, display: bool) -> list[SiteConfig]:
 
 
 class FullRefresh:
-    def __init__(self, pc: ProcessConfig, threads: int, display: bool):
-        self.started = time.monotonic()
+    def __init__(self, pc: ProcessConfig, threads: int, display: bool, *, started=None):
+        self.started = time.monotonic() if started is None else started
         self.group = pc.groups[GROUP]
         item = pc.storage.items[self.group.targets["clash"]]
         self.username, self.gist_id, self.token = item.username, item.gist_id, pc.storage.token
@@ -190,7 +193,7 @@ class FullRefresh:
             try:
                 candidates, _ = merge_candidates(isolated, [])
                 stripped = [{k: v for k, v in n.items() if k not in ("sub", "_relay_only")} for n in candidates]
-                self.relay_pool[:0] = core_filter(stripped, Counter(), candidates=True)
+                self.relay_pool[:0] = [dict(n, _relay_only=True) for n in core_filter(stripped, Counter(), candidates=True)]
             except Exception as exc:
                 logger.warning("额外回国候选未通过检查（%s），继续原采集", type(exc).__name__)
         mask_credentials(merged)
@@ -212,71 +215,110 @@ class FullRefresh:
                 for name, value in stats.items():
                     f.write(f"|{name}|{value}|\n")
 
-    def publish(self, live, converter, *, failed=()):
-        # Both lists come from the same de-duplicated check. Never replace first-pass successes.
+    def run(self, candidates, converter, direct_check):
+        # Apply upstream duplicate semantics before splitting paths. Label changes never
+        # form part of node_identity, which also links history to the final profiles.
+        candidates = clash.filter_proxies(list(candidates))["proxies"]
+        candidates.sort(key=lambda n: (self.community.signal(n) is not True,
+                                       node_identity(n) in self.community.sources))
+        cn = mainland.screen(self.relay_pool, candidates, self.started + MAINLAND_CUTOFF)
+        self.exhausted = {node_identity(n): n for n in candidates if node_identity(n) in cn.exhausted}
+        self.report("大陆跳板首测（任一入口通过即保留）", cn.stats)
+        self.previous = [n for n in self.previous if node_identity(n) not in cn.excluded]
+        countries = defaultdict(list)
+        pending = []
+        for n in candidates:
+            key = node_identity(n)
+            if route := cn.routes.get(key):
+                countries[route.country].append(n)
+            elif key not in cn.excluded:
+                pending.append(n)
+        domestic = label_groups(countries)
+        missing = shortages(n["name"] for n in domestic)
+        self.report("大陆首测数量缺口", missing)
+        if not pending or not any(missing.values()):
+            try:
+                self._publish(domestic, cn, [], [], [], converter, gate=bool(pending))
+                self.report("测速决策", {"大陆通过": len(domestic), "GitHub 直测": 0, "可补测候选": len(pending)})
+                return
+            except SupplementNeeded as exc:
+                logger.info("客户端实际可用数量不足，补充 GitHub 测试（%s）", exc)
+
+        self.report("测速决策", {"大陆通过": len(domestic), "交给 GitHub 补测": len(pending)})
+        failed = []
+        try:
+            live = direct_check(pending, failed)
+        except Exception as exc:
+            if not domestic:
+                raise
+            logger.warning("GitHub 直测中断（%s），保留大陆已通过节点", type(exc).__name__)
+            live, failed = [], []
+        # Only explicit negative results get the alternative HTTPS test.
+        failed.sort(key=lambda n: (node_identity(n) in self.community.sources, self.community.signal(n) is not True))
+        recovered, checked = recover_failed(failed) if failed else ([], 0)
+        self.report("首轮落选节点补测（GitHub 网络）", {
+            "首轮通过": len(live), "首轮未通过": len(failed), "完成补测": checked,
+            "补测未完成": len(failed) - checked, "补测通过": len(recovered),
+            "合并通过": len(live) + len(recovered),
+        })
+        self._publish(domestic, cn, live, failed[:checked], recovered, converter, gate=False)
+
+    def _publish(self, domestic, cn, live, failed, recovered, converter, *, gate):
         delays = {}
         for n in live:
             value = n.pop("delay", None)
             if type(value) is int and 0 < value <= 60000:
                 delays[node_identity(n)] = value
-
-        def priority(n):
-            # Keep all previous recovery slots ahead of new, unproven sources.
-            return (node_identity(n) in self.community.sources, self.community.signal(n) is not True)
-
-        failed = sorted(failed, key=priority)
-        recovered, checked = recover_failed(failed)
         combined = live + recovered
-        self.report("首轮落选节点补测（GitHub 网络）", {
-            "首轮通过": len(live), "首轮未通过": len(failed), "完成补测": checked,
-            "补测未完成": len(failed) - checked, "补测通过": len(recovered),
-            "合并通过": len(combined),
-        })
-        log_stage("连通性检测后", combined, logger.info)
-        nodes, geo = label_verified_nodes(combined, num_threads=self.threads)
-        # GEO renames nodes. Match connection parameters, never just host, port or source label.
+        log_stage("连通性检测后", domestic + combined, logger.info)
+        ordinary, geo = (label_verified_nodes(combined, num_threads=self.threads) if combined
+                         else ([], {"unknown": 0}))
         recovered_ids = {node_identity(n) for n in recovered}
-        additions = [n for n in nodes if node_identity(n) in recovered_ids]
-        recovered_names = {n["name"] for n in additions}
-        # A local error or an incomplete CF batch is not a confirmed second failure.
-        direct_ids = {node_identity(n) for n in combined}
-        remaining = [n for n in failed[:checked] if node_identity(n) not in direct_ids]
-        confirmed = set()
-        sample = [n for n in nodes if node_identity(n) in self.community.sources]
-        sample.sort(key=lambda n: self.community.signal(n) is not True)
-        # The Actions job has 330 minutes. Keep a margin for the existing conversion,
-        # 20-minute client recheck and independent uploads even on slow collection runs.
-        if time.monotonic() - self.started > RECHECK_CUTOFF:
-            extra, routes, stats = [], {}, {"剩余时间不足，跳过额外复测": 1}
-        else:
-            extra, routes, stats = mainland.recover(self.relay_pool, remaining, nodes,
-                                                     sample=sample, confirmed=confirmed)
-            confirmed.update(node_identity(n) for n in extra)
-        self.report("大陆出口补测（独立出口，成功后只收录末端节点）", stats)
-        nodes.extend(extra)
+        # Never publish a confirmed return exit or store it as a pending historical node.
+        cn_flags = {node_identity(n) for n in ordinary if n["name"].startswith("🇨🇳 ")}
+        self.previous = [n for n in self.previous if node_identity(n) not in cn_flags]
+        nodes = list(domestic)
+        seen = set(cn.routes) | cn.excluded | cn_flags
+        for n in ordinary:
+            key = node_identity(n)
+            if key not in seen:
+                nodes.append(n)
+                seen.add(key)
         self.report("连通与出口检测", {
-            "GitHub 连通通过": len(combined), "未知地区剔除": geo["unknown"], "最终可用": len(nodes),
-            "大陆出口另增": len(extra),
-            "其中补测且出口确认": len(additions),
-            "其中补测 SS": sum(n["type"] == "ss" for n in additions),
-            "其中补测 VMess": sum(n["type"] == "vmess" for n in additions),
+            "大陆通过": len(domestic), "GitHub 连通通过": len(combined), "未知地区剔除": geo["unknown"],
+            "回国出口隔离": len(cn_flags), "最终可用": len(nodes),
+            "其中补测且出口确认": sum(node_identity(n) in recovered_ids for n in nodes),
         })
         if not nodes:
             raise RuntimeError("无法确认出口地区，保留上次订阅和快照")
-        try:
-            ordered, ratings, retry, details = quality.rank(
-                nodes, self.previous, live, failed, self.fresh, self.community,
-                self.state.get("quality", {}), delays, confirmed)
-            snapshot = snapshot_content(ordered, quality=ratings, retry=retry)
-            nodes = ordered
-            self.report("质量评分（仅同地区排序，无淘汰线）", details)
-        except Exception as exc:
-            logger.warning("评分不可用（%s），按原顺序发布所有已验证节点", type(exc).__name__)
-            snapshot = snapshot_content(nodes)
-        self.shared["verified-nodes.json"] = {"content": snapshot}
-        arrivals = {n["name"]: self.community.sources[node_identity(n)] for n in nodes
-                    if node_identity(n) in self.community.sources}
+        # No attempt or a partial relay sweep must not count as an independent failure.
+        failures = {node_identity(n): n for n in failed}
+        failures.update(self.exhausted)
+        confirmed = set(cn.routes)
+        cn_times = {key: round(route.seconds * 1000) for key, route in cn.routes.items()}
+        ordered, ratings, retry, details = quality.rank(
+            nodes, self.previous, live, list(failures.values()), self.fresh, self.community,
+            self.state.get("quality", {}), delays, confirmed, cn_times=cn_times)
+        self.report("质量评分（同地区大陆优先，无淘汰线）", details)
+        # Temporary labels from each path may collide. Number the merged order once;
+        # each client closes its own remaining gaps after protocol validation.
+        counters = Counter()
+        nodes = []
+        for n in ordered:
+            prefix = n["name"].rsplit(" ", 1)[0]
+            counters[prefix] += 1
+            nodes.append(dict(n, name=f"{prefix} {counters[prefix]:03d}"))
+        self.shared["verified-nodes.json"] = {"content": snapshot_content(nodes, quality=ratings, retry=retry)}
+        routes, arrivals, recovered_names = {}, {}, set()
+        for n in nodes:
+            key, name = node_identity(n), n["name"]
+            if key in cn.routes:
+                routes[name] = cn.routes[key]
+            if key in self.community.sources:
+                arrivals[name] = self.community.sources[key]
+            if key in recovered_ids:
+                recovered_names.add(name)
         publish_profiles(nodes, self.group.targets, converter, self.username, self.gist_id, self.token,
-                         shared=self.shared,
-                         require_primary=True, recheck_rendered=True, recovered_names=recovered_names,
-                         cn_routes=routes, arrivals=arrivals)
+                         shared=self.shared, require_primary=True, recheck_rendered=True,
+                         recovered_names=recovered_names, cn_routes=routes, arrivals=arrivals,
+                         check_capacity=gate)

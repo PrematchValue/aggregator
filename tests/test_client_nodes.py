@@ -74,6 +74,17 @@ class InputTests(unittest.TestCase):
         raw = proxy(network="grpc", path="unrelated", **{"grpc-opts": {"grpc-service-name": "KeepCase"}})
         self.assertEqual(client.normalize_nodes([raw], Counter()), [raw])
 
+    def test_unquoted_sni_off_is_str_and_tls_flags_remain_boolean(self):
+        profile = ("proxies:\n  - {name: jp, type: hysteria2, server: node.example, port: 443, "
+                   "sni: off, skip-cert-verify: false}\n  - {name: jp2, type: vmess, server: node.example, "
+                   "port: 444, servername: off, tls: true}\nrules: [MATCH]\n")
+        with patch.object(client, "core_filter", side_effect=lambda ns, stats: ns):
+            output = yaml.safe_load(client.check_clash(profile, Counter()))
+        a, b = output["proxies"]
+        self.assertEqual((a["sni"], b["servername"]), ("off", "off"))
+        self.assertIs(a["skip-cert-verify"], False)
+        self.assertIs(b["tls"], True)
+
     def test_legacy_path_and_servername(self):
         raw = proxy(servername="test.example,jp", **{"ws-path": "?ed=2048"})
         self.assertEqual(client.normalize_nodes([raw], Counter()),
