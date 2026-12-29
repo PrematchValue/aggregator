@@ -2,7 +2,7 @@
 
 The existing Gist is the sole persistence store. Every new Refresh merges the
 last verified snapshot with newly acquired nodes and subjects both to the
-original Mihomo liveness and exit-country checks.
+Mihomo liveness and exit-country checks.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ MAX_BYTES = 24 * 1024 * 1024
 MAX_NODES = 30000
 
 
-def _identity(node: dict) -> str:
+def node_identity(node: dict) -> str:
     clean = {str(k): v for k, v in node.items()
              if k not in META and not str(k).startswith("_")}
     encoded = json.dumps(clean, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
@@ -42,7 +42,7 @@ def merge_candidates(fresh: list[dict], old: list[dict]) -> tuple[list[dict], in
         for entry in collection:
             if not _valid(entry):
                 continue
-            identity = _identity(entry)
+            identity = node_identity(entry)
             if identity in seen:
                 continue
             seen.add(identity)
@@ -67,7 +67,7 @@ def snapshot_content(nodes: list[dict]) -> str:
     for node in nodes:
         if not _valid(node):
             continue
-        identity = _identity(node)
+        identity = node_identity(node)
         if identity in seen:
             continue
         seen.add(identity)

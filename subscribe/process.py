@@ -238,6 +238,7 @@ def aggregate(args: argparse.Namespace) -> None:
         workspace = os.path.join(PATH, "clash")
         filename = "config.yaml"
         starttime = time.time()
+        failed = [] if session else None
         nochecks = pipeline.check_alive_proxies(
             proxies=proxies,
             clash_bin=clash_bin,
@@ -250,10 +251,11 @@ def aggregate(args: argparse.Namespace) -> None:
             display=display,
             skip=args.skip_alive_check,
             group=k,
+            failed=failed,
         )
 
         if session:
-            session.publish(nochecks, subconverter_bin)
+            session.publish(nochecks, subconverter_bin, failed=failed)
             return
 
         for item in nochecks:

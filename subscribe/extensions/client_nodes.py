@@ -145,7 +145,7 @@ def write_core_config(path: Path, config: dict) -> None:
 def _core_test(batch, binary: Path, folder: Path) -> int | None:
     """Return only a zero-based parsing error index. Never log core output or secrets."""
     path = folder / "check.yaml"
-    write_core_config(path, {"proxies": clean_nodes(batch), "rules": ["MATCH,DIRECT"]})
+    write_core_config(path, {"proxies": batch, "rules": ["MATCH,DIRECT"]})
     try:
         result = subprocess.run([str(binary), "-t", "-d", str(folder), "-f", str(path)],
                                 cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -160,11 +160,16 @@ def _core_test(batch, binary: Path, folder: Path) -> int | None:
     return int(match[1])
 
 
+def candidate_probes(nodes):
+    """Isolate pre-GEO tests from user labels, reserved names and DNS output metadata."""
+    return [dict(n, name=f"probe-{i}") for i, n in enumerate(clean_nodes(nodes))]
+
+
 def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:
     """Test the actual proxy definitions, independent of rules and Smart groups."""
     kept = list(nodes)
     # During discovery, names can still collide. Production names are assigned after GEO.
-    probes = ([dict(n, name=f"probe-{i}") for i, n in enumerate(kept)] if candidates else list(kept))
+    probes = candidate_probes(kept) if candidates else clean_nodes(kept)
     with tempfile.TemporaryDirectory(prefix="proxy-check-") as tmp:
         folder = Path(tmp)
         binary = core_binary(folder)
@@ -180,7 +185,7 @@ def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:
     raise ValueError("无节点通过 Mihomo 配置检查")
 
 
-def check_clash(profile: str, stats: Counter, *, verified=None) -> str:
+def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset()) -> str:
     """Prune before policy generation. Smart inherits this exact same checked proxy block."""
     doc = yaml.safe_load(profile)
     if not isinstance(doc, dict) or ("proxies" in doc) == ("Proxy" in doc):
@@ -195,7 +200,7 @@ def check_clash(profile: str, stats: Counter, *, verified=None) -> str:
     kept = core_filter(nodes, stats)
     if verified is not None:
         from extensions.connection_check import recheck
-        kept = recheck(kept, verified, stats)
+        kept = recheck(kept, verified, stats, recovered_names=recovered_names)
         if stats["原参数恢复"]:
             kept = core_filter(kept, stats)
     stats["保留"] = len(kept)

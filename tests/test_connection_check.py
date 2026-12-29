@@ -176,12 +176,64 @@ class RecheckTests(unittest.TestCase):
     def test_batching_and_budget(self):
         nodes = [node(i) for i in range(130)]
         with patch.object(live, "core_binary", return_value=Path("core")), \
-             patch.object(live, "_test_batch", side_effect=lambda batch, *a: [live.FIRST] * len(batch)) as test:
+             patch.object(live, "_test_batch", side_effect=lambda batch, *a, **kw: [live.FIRST] * len(batch)) as test:
             self.assertEqual(live._probe(nodes, float("inf")), [live.FIRST] * len(nodes))
             self.assertEqual([len(c.args[0]) for c in test.call_args_list], [64, 64, 2])
             self.assertFalse(test.call_args.args[1].exists())
             with self.assertRaises(TimeoutError):
                 live._probe(nodes, 0)
+
+    def test_failed_candidate_gets_one_isolated_tls_probe_with_original_data_preserved(self):
+        nodes = [node(1, "ss", name="DIRECT", _airport_dns={"secret": "fixture"}),
+                 node(2, name="DIRECT", password="fixture")]
+        before = deepcopy(nodes)
+        proc = MagicMock()
+        proc.poll.return_value = None
+        config = {}
+
+        def spawn(args, **kwargs):
+            config.update(yaml.safe_load(Path(args[-1]).read_text()))
+            return proc
+
+        with patch.object(live, "core_binary", return_value=Path("core")), \
+             patch("location.PortReservation.reserve", return_value=[13331, 13332]), \
+             patch("location._wait_listener"), patch.object(live.subprocess, "Popen", side_effect=spawn), \
+             patch.object(live, "_https_204", side_effect=lambda port, *args: port == 13331) as request:
+            recovered, checked = live.recover_failed(nodes)
+        self.assertEqual(checked, 2)
+        self.assertEqual(recovered, nodes[:1])
+        self.assertEqual(nodes, before)
+        self.assertNotIn("_airport_dns", config["proxies"][0])
+        self.assertEqual([p["name"] for p in config["proxies"]], ["probe-0", "probe-1"])
+        self.assertEqual([p["proxy"] for p in config["listeners"]], ["probe-0", "probe-1"])
+        self.assertCountEqual([c.args[:3] for c in request.call_args_list],
+                              [(port, "https://cp.cloudflare.com/generate_204", 8) for port in (13331, 13332)])
+        self.assertTrue(request.call_args.args[3].check_hostname)
+        self.assertEqual(request.call_args.args[3].verify_mode, ssl.CERT_REQUIRED)
+
+    def test_partial_recovery_preserves_completed_batches_only(self):
+        nodes = [node(i) for i in range(65)]
+        for error in (TimeoutError("fixture"), RuntimeError("fixture"), [], [live.RETRY, live.RETRY]):
+            with patch.object(live, "core_binary", return_value=Path("core")), \
+                 patch.object(live, "_test_batch", side_effect=[[live.RETRY] + [live.FAILED] * 63, error]):
+                self.assertEqual(live.recover_failed(nodes), (nodes[:1], 64))
+        with patch.object(live, "core_binary") as binary:
+            self.assertEqual(live.recover_failed([]), ([], 0))
+            binary.assert_not_called()
+
+    def test_only_recovered_nodes_switch_second_rendered_target(self):
+        first, recovered = node(1), node(2)
+        proc = MagicMock()
+        proc.poll.return_value = None
+        with patch("location.PortReservation.reserve", return_value=[13101, 13102]), \
+             patch("location._wait_listener"), patch.object(live.subprocess, "Popen", return_value=proc), \
+             patch.object(live, "_https_204", side_effect=lambda p, url, *a: url == live.RECOVERY_URL) as request:
+            result = live._test_batch([first, recovered], self.tmp, Path("core"), None,
+                                      recovered_names={recovered["name"]})
+        self.assertEqual(result, [live.FAILED, live.RETRY])
+        self.assertCountEqual([c.args[:2] for c in request.call_args_list],
+                              [(13101, TEST_URL), (13102, TEST_URL), (13101, live.RETRY_URL),
+                               (13102, live.RECOVERY_URL)])
 
     @unittest.skipUnless(shutil.which("openssl"), "loopback certificate requires openssl")
     def test_loopback_https_and_bundled_core_when_installed(self):
@@ -224,6 +276,9 @@ class RecheckTests(unittest.TestCase):
             with patch.object(live, "TEST_URL", url), patch.object(live, "RETRY_URL", url):
                 actual = live._test_batch(samples, self.tmp, live.core_binary(self.tmp), client_context)
             self.assertEqual(actual, [live.FIRST, live.FAILED])
+            with patch.object(live, "RECOVERY_URL", url), \
+                 patch.object(live.ssl, "create_default_context", return_value=client_context):
+                self.assertEqual(live.recover_failed(samples), (samples[:1], 2))
 
 
 class ClientBackupTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Recheck already verified proxy endpoints as rendered by SubConverter.
+"""Recover failed Refresh candidates and check proxies rendered by SubConverter.
 
 Use per-node loopback listeners like the GEO step, with no global proxy, API,
 provider, subscription, or imported client routes. Check the destination's
@@ -17,11 +17,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from extensions.client_nodes import core_binary, write_core_config
+from extensions.client_nodes import candidate_probes, core_binary, write_core_config
 from extensions.profile_layout import TEST_URL
 from logger import logger
 
 RETRY_URL = "https://www.google.com/generate_204"
+RECOVERY_URL = "https://cp.cloudflare.com/generate_204"
 FIRST, RETRY, FAILED = "首测通过", "复测通过", "两次未通过"
 RESTORED, OMITTED = "原参数恢复", "本轮未收录"
 UNMATCHED = "地址不匹配"
@@ -47,7 +48,7 @@ def _https_204(port, url, timeout, context):
         conn.close()
 
 
-def _test_batch(nodes, folder, binary, context):
+def _test_batch(nodes, folder, binary, context, *, recovery=False, recovered_names=frozenset()):
     from location import PortReservation, _wait_listener
 
     reservation = PortReservation()
@@ -68,10 +69,18 @@ def _test_batch(nodes, folder, binary, context):
         for port in ports:
             _wait_listener(port, proc, timeout=10)
         results = [FAILED] * len(nodes)
-        for url, timeout, workers, passed in ((TEST_URL, 5, 12, FIRST), (RETRY_URL, 8, 6, RETRY)):
+        # One independent attempt before GEO. After conversion keep both tests,
+        # using the proven alternate target for recovered nodes on the second try.
+        rounds = ((RECOVERY_URL, 8, 8, RETRY),) if recovery else (
+            (TEST_URL, 5, 12, FIRST), (RETRY_URL, 8, 6, RETRY))
+        for url, timeout, workers, passed in rounds:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                pending = {i: pool.submit(_https_204, ports[i], url, timeout, context)
-                           for i, result in enumerate(results) if result == FAILED}
+                pending = {}
+                for i, result in enumerate(results):
+                    if result == FAILED:
+                        alternate = passed == RETRY and nodes[i]["name"] in recovered_names
+                        target = RECOVERY_URL if alternate else url
+                        pending[i] = pool.submit(_https_204, ports[i], target, timeout, context)
                 for i, task in pending.items():
                     if task.result():
                         results[i] = passed
@@ -87,21 +96,43 @@ def _test_batch(nodes, folder, binary, context):
             proc.wait()
 
 
-def _probe(nodes, deadline):
-    results = []
+def _batches(nodes, deadline, *, recovery=False, recovered_names=frozenset()):
     if not nodes:
-        return results
+        return
+    label = "首轮落选节点补测" if recovery else "订阅复测"
     context = ssl.create_default_context()
     with tempfile.TemporaryDirectory(prefix="profile-recheck-") as tmp:
         folder = Path(tmp)
         binary = core_binary(folder)
         for start in range(0, len(nodes), _BATCH):
             if time.monotonic() >= deadline:
-                raise TimeoutError("订阅复测超时")
+                raise TimeoutError(f"{label}超时")
             batch = nodes[start:start + _BATCH]
-            results.extend(_test_batch(batch, folder, binary, context))
-            logger.info("Mihomo 订阅复测进度 %d/%d", len(results), len(nodes))
-    return results
+            probes = candidate_probes(batch) if recovery else batch
+            results = _test_batch(probes, folder, binary, context,
+                                  recovery=recovery, recovered_names=recovered_names)
+            if len(results) != len(batch):
+                raise RuntimeError(f"{label}结果不完整")
+            logger.info("Mihomo %s进度 %d/%d", label, start + len(batch), len(nodes))
+            yield batch, results
+
+
+def _probe(nodes, deadline, *, recovered_names=frozenset()):
+    return [result for _, results in _batches(nodes, deadline, recovered_names=recovered_names)
+            for result in results]
+
+
+def recover_failed(nodes):
+    """Only completed batches may add candidates. Never fail the primary pass."""
+    recovered, checked = [], 0
+    try:
+        for batch, results in _batches(nodes, time.monotonic() + _LIMIT, recovery=True):
+            recovered.extend(node for node, result in zip(batch, results, strict=True) if result == RETRY)
+            checked += len(batch)
+    except Exception as exc:
+        # The core or a local listener may fail. Do not log potentially sensitive node details.
+        logger.warning("补测提前结束（%s），保留首轮通过和已确认的补测结果", type(exc).__name__)
+    return recovered, checked
 
 
 def _endpoint(node):
@@ -121,7 +152,7 @@ def _report(rows):
             summary.write("\n" + "\n".join(lines) + "\n")
 
 
-def recheck(rendered, verified, stats):
+def recheck(rendered, verified, stats, *, recovered_names=frozenset()):
     """Restore a unique, previously verified source only if it works now."""
     sources = defaultdict(list)
     endpoints = set()
@@ -133,7 +164,7 @@ def recheck(rendered, verified, stats):
     deadline = time.monotonic() + _LIMIT
     eligible = [i for i, node in enumerate(rendered) if _endpoint(node) in endpoints]
     results = [UNMATCHED] * len(rendered)
-    checked = _probe([rendered[i] for i in eligible], deadline)
+    checked = _probe([rendered[i] for i in eligible], deadline, recovered_names=recovered_names)
     for i, result in zip(eligible, checked, strict=True):
         results[i] = result
     candidates, rows = {}, defaultdict(Counter)
@@ -150,7 +181,7 @@ def recheck(rendered, verified, stats):
             matches = sources[(node["name"], node["type"], _endpoint(node))]
             if len(matches) == 1 and matches[0] != node:
                 candidates[i] = matches[0]
-    retest = _probe(list(candidates.values()), deadline) if candidates else []
+    retest = _probe(list(candidates.values()), deadline, recovered_names=recovered_names) if candidates else []
     restored = {idx: candidates[idx] for idx, result in zip(candidates, retest, strict=True)
                 if result in (FIRST, RETRY)}
     kept = []
@@ -164,6 +195,7 @@ def recheck(rendered, verified, stats):
             row(node)[OMITTED] += 1
     for counts in rows.values():
         stats.update(counts)
+    stats["补测收录"] = sum(n["name"] in recovered_names for n in kept)
     _report(rows)
     if not kept:
         raise RuntimeError("转换后复测没有可用节点，保留原 Clash 与 Smart 订阅")

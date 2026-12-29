@@ -12,11 +12,12 @@ from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
 from crawl.helpers import naming_task
 from discovery import collect_airport, parse_records
 from extensions.client_nodes import core_filter, normalize_nodes
+from extensions.connection_check import recover_failed
 from extensions.geo_labels import label_verified_nodes
 from extensions.node_dns import log_stage, mask_credentials
 from extensions.profile_publish import publish_profiles
 from extensions.subscription_history import SubscriptionHistory
-from extensions.verified_nodes import gist_files, merge_candidates, nodes_from_files, snapshot_content
+from extensions.verified_nodes import gist_files, merge_candidates, node_identity, nodes_from_files, snapshot_content
 from logger import logger
 from urlvalidator import isurl
 
@@ -141,15 +142,32 @@ class FullRefresh:
                 for name, value in stats.items():
                     f.write(f"|{name}|{value}|\n")
 
-    def publish(self, live, converter):
-        log_stage("连通性检测后", live, logger.info)
-        if not live:
+    def publish(self, live, converter, *, failed=()):
+        # Both lists come from the same de-duplicated check. Never replace first-pass successes.
+        recovered, checked = recover_failed(failed)
+        combined = live + recovered
+        self.report("首轮落选节点补测（GitHub 网络）", {
+            "首轮通过": len(live), "首轮未通过": len(failed), "完成补测": checked,
+            "补测未完成": len(failed) - checked, "补测通过": len(recovered),
+            "合并通过": len(combined),
+        })
+        log_stage("连通性检测后", combined, logger.info)
+        if not combined:
             raise RuntimeError("没有节点通过连通性检测，保留上次订阅和快照")
-        nodes, geo = label_verified_nodes(live, num_threads=self.threads)
-        self.report("连通与出口检测", {"连通通过": len(live), "未知地区剔除": geo["unknown"], "最终可用": len(nodes)})
+        nodes, geo = label_verified_nodes(combined, num_threads=self.threads)
+        # GEO renames nodes. Match connection parameters, never just host, port or source label.
+        recovered_ids = {node_identity(n) for n in recovered}
+        additions = [n for n in nodes if node_identity(n) in recovered_ids]
+        recovered_names = {n["name"] for n in additions}
+        self.report("连通与出口检测", {
+            "连通通过": len(combined), "未知地区剔除": geo["unknown"], "最终可用": len(nodes),
+            "其中补测且出口确认": len(additions),
+            "其中补测 SS": sum(n["type"] == "ss" for n in additions),
+            "其中补测 VMess": sum(n["type"] == "vmess" for n in additions),
+        })
         if not nodes:
             raise RuntimeError("无法确认出口地区，保留上次订阅和快照")
         self.shared["verified-nodes.json"] = {"content": snapshot_content(nodes)}
         publish_profiles(nodes, self.group.targets, converter, self.username, self.gist_id, self.token,
                          shared=self.shared, retire_legacy=self.retire_legacy,
-                         require_primary=True, recheck_rendered=True)
+                         require_primary=True, recheck_rendered=True, recovered_names=recovered_names)

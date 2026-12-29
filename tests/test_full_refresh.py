@@ -173,8 +173,9 @@ class ProcessIntegrationTests(unittest.TestCase):
                                   allow_unicode=True, sort_keys=False)
             (folder / "clash.yaml").write_text(body)
         elif artifact == "convert_surge":
+            policies = "".join(f"{n['name']} = trojan, {n['server']}, 443, password=test\n" for n in nodes)
             (folder / "surge.conf").write_text(
-                f"[General]\n[Proxy]\n{tag} = trojan, x.example, 443, password=test\n[Rule]\nFINAL,DIRECT\n")
+                f"[General]\n[Proxy]\n{policies}[Rule]\nFINAL,DIRECT\n")
         elif artifact == "convert_singbox":
             (folder / "singbox.json").write_text(json.dumps({
                 "dns": {"servers": [{"type": "https", "tag": "dns_proxy", "server": "1.1.1.1"}]},
@@ -185,7 +186,8 @@ class ProcessIntegrationTests(unittest.TestCase):
             raise AssertionError(artifact)
         return True
 
-    def exercise(self, *, alive=True, smart=True, known=True, transport=False, post_probe=None, sample=None):
+    def exercise(self, *, alive=True, smart=True, known=True, transport=False, post_probe=None, sample=None,
+                 recover=(), recovery_error=False):
         fields = ({"network": "ws", "ws-opts": {"path": "Abc?ed=2048"}, "sni": "edge.example,jp,jp"}
                   if transport else {})
         old = source_files(OLD, LATE)
@@ -209,8 +211,14 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch("pipeline.subprocess.Popen"))
         self.enterContext(patch("extensions.full_refresh.core_filter", side_effect=lambda n, *a, **kw: n))
         self.enterContext(patch("extensions.client_nodes.core_filter", side_effect=lambda n, *a, **kw: n))
+        self.enterContext(patch("extensions.connection_check.core_binary", return_value=Path("core")))
+        def second(batch, *args, **kwargs):
+            if recovery_error:
+                raise RuntimeError("local core")
+            return ["复测通过" if n["server"] in recover else "两次未通过" for n in batch]
+        self.second = self.enterContext(patch("extensions.connection_check._test_batch", side_effect=second))
         if post_probe is None:
-            post_probe = lambda nodes, deadline: ["首测通过"] * len(nodes)
+            post_probe = lambda nodes, deadline, **kw: ["首测通过"] * len(nodes)
         self.after_conversion = self.enterContext(patch("extensions.connection_check._probe", side_effect=post_probe))
         self.enterContext(patch("pipeline.time.sleep"))
         self.checked = set()
@@ -222,10 +230,11 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch("clash.check", side_effect=check))
         def locate(batch, num_threads):
             selected = [dict(n, name="🇯🇵 日本 001") for n in batch if n["server"] == "x.example" and known]
+            selected += [dict(n, name="🇺🇸 美国 001") for n in batch if n["server"] == "z.example" and known]
             if sample and selected:
                 selected = [dict(sample, name=selected[0]["name"])]
             return selected, {"checked": len(batch), "unknown": len(batch) - len(selected)}
-        self.enterContext(patch.object(full, "label_verified_nodes", side_effect=locate))
+        self.locate = self.enterContext(patch.object(full, "label_verified_nodes", side_effect=locate))
         self.enterContext(patch("subconverter.convert", side_effect=self.fake_converter))
         def capture(**kwargs):
             self.calls.append((kwargs["group"], kwargs["payload"]["files"]))
@@ -257,6 +266,50 @@ class ProcessIntegrationTests(unittest.TestCase):
             profile = yaml.safe_load(content)
             self.assertEqual(next(g["type"] for g in profile["proxy-groups"] if g["name"] == "日本节点"), typ)
 
+    def test_only_first_pass_rejects_enter_recovery_then_regular_geo_and_both_clients(self):
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+        self.exercise(recover={"z.example"})
+        self.second.assert_called_once()
+        self.assertTrue(self.second.call_args.kwargs["recovery"])
+        self.assertEqual([n["server"] for n in self.second.call_args.args[0]], ["z.example"])
+        self.assertCountEqual([n["server"] for n in self.locate.call_args.args[0]],
+                              ["x.example", "y.example", "z.example"])
+        self.assertEqual(self.after_conversion.call_args.kwargs["recovered_names"], {"🇺🇸 美国 001"})
+        groups = dict(self.calls)
+        saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"]
+        self.assertEqual([n["server"] for n in saved], ["x.example", "z.example"])
+        for fmt in ("clash", "clash-smart"):
+            profile = yaml.safe_load(groups[fmt][fmt + ".yaml"]["content"])
+            self.assertEqual([n["server"] for n in profile["proxies"][:-1]], ["x.example", "z.example"])
+            usa = next(g for g in profile["proxy-groups"] if g["name"] == "美国节点")
+            self.assertEqual(usa["proxies"], ["🇺🇸 美国 001"])
+        for name in ("surge.conf", "surge-proxy.conf"):
+            self.assertIn("🇺🇸 美国 001 = trojan, z.example", groups["surge"][name]["content"])
+        report = summary.read_text()
+        self.assertIn("|首轮通过|2|", report)
+        self.assertIn("|其中补测且出口确认|1|", report)
+        self.assertEqual(report.count("其中补测收录=1"), 2)
+        self.assertNotIn("z.example", report)
+
+    def test_even_if_first_round_is_empty_only_recovered_and_located_nodes_survive(self):
+        self.exercise(alive=False, recover={"x.example", "y.example"})
+        self.assertCountEqual([n["server"] for n in self.locate.call_args.args[0]], ["x.example", "y.example"])
+        saved = dict(self.calls)["clash"]["verified-nodes.json"]["content"]
+        self.assertEqual([n["server"] for n in json.loads(saved)["nodes"]], ["x.example"])
+
+    def test_recovery_outage_keeps_first_round(self):
+        self.exercise(recovery_error=True)
+        self.assertEqual({n["server"] for n in self.locate.call_args.args[0]}, {"x.example", "y.example"})
+        self.assertIn("clash-smart", dict(self.calls))
+
+    def test_recovered_profile_still_requires_final_connection_check(self):
+        self.exercise(recover={"z.example"}, post_probe=[["首测通过", "两次未通过"]])
+        for fmt in ("clash", "clash-smart"):
+            content = dict(self.calls)[fmt][fmt + ".yaml"]["content"]
+            self.assertNotIn("z.example", content)
+            self.assertIn("x.example", content)
+
     def test_smart_failure_does_not_delete_the_only_working_smart_profile(self):
         with self.assertRaises(RuntimeError):
             self.exercise(smart=False)
@@ -265,7 +318,7 @@ class ProcessIntegrationTests(unittest.TestCase):
 
     def test_two_unreachable_destinations_do_not_replace_existing_clash_files(self):
         with self.assertRaises(RuntimeError):
-            self.exercise(post_probe=lambda nodes, deadline: ["两次未通过"] * len(nodes))
+            self.exercise(post_probe=lambda nodes, deadline, **kw: ["两次未通过"] * len(nodes))
         groups = dict(self.calls)
         self.assertTrue({"clash", "clash-smart"}.isdisjoint(groups))
         self.assertIn("surge", groups)
@@ -289,7 +342,7 @@ class ProcessIntegrationTests(unittest.TestCase):
             result = old_converter(binname, artifact)
             if artifact == "convert_surge":
                 path = self.tmp / "subconverter/surge.conf"
-                path.write_text(path.read_text().replace("trojan, x.example, 443, password=test",
+                path.write_text(path.read_text().replace("trojan, 192.0.2.12, 443, password=test",
                                                          "vmess, 192.0.2.12, 443, username=testonly, tls=true"))
             elif artifact == "convert_clash":
                 path = self.tmp / "subconverter/clash.yaml"

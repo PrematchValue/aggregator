@@ -156,6 +156,8 @@ def check_alive_proxies(
     display: bool = True,
     skip: bool = False,
     group: str = "",
+    *,
+    failed: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     if not proxies:
         return []
@@ -183,6 +185,10 @@ def check_alive_proxies(
     except Exception:
         logger.error(f"terminate clash process error, group: {group}")
 
+    # Capture only actual negative results after upstream filtering and deduplication.
+    # Missing results, skipped nodes and candidates removed before this test do not enter recovery.
+    if failed is not None:
+        failed.extend(node for node, ok in zip(checks, masks, strict=True) if ok is False)
     availables = [checks[i] for i in range(len(checks)) if masks[i]]
     nochecks.extend(availables)
     logger.info(
