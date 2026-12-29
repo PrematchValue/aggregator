@@ -127,7 +127,8 @@ def _policy(protocol: str, params: str, *, name="", tls_names=None, stats=None) 
     return ", ".join(fields) if changed else params
 
 
-def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset(), cn_names=frozenset()):
+def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset(), cn_names=frozenset(),
+                dedicated_names=frozenset()):
     """Isolate invalid proxies before building policy groups and the policy-path file."""
     tls_names = _vmess_names(source_nodes)
     cn_sources = {n["name"]: (n["type"], n["server"].strip("[]").lower(), int(n["port"]))
@@ -168,6 +169,8 @@ def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset(),
                 stats["补测收录"] += 1
             if m[1].strip() in cn_names:
                 stats["大陆收录"] += 1
+                if m[1].strip() in dedicated_names:
+                    stats["专用源收录"] += 1
             kept += 1
         output.append(original)
     if sections != 1 or not kept:

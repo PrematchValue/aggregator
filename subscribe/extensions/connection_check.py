@@ -232,6 +232,8 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes
         stats.update(counts)
     stats["补测收录"] = sum(n["name"] in recovered_names for n in kept)
     stats["大陆收录"] = sum(n["name"] in cn_routes for n in kept)
+    stats["专用源收录"] = sum(bool(cn_routes[n["name"]].relay.node.get("_relay_only"))
+                            for n in kept if n["name"] in cn_routes)
     _report(rows)
     if not kept:
         raise RuntimeError("转换后复测没有可用节点，保留原 Clash 与 Smart 订阅")

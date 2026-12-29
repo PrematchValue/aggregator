@@ -12,7 +12,7 @@ import utils
 from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
 from crawl.helpers import naming_task
 from discovery import collect_airport, parse_records
-from extensions import mainland
+from extensions import mainland, mainland_sources
 from extensions.client_nodes import core_filter, normalize_nodes
 from extensions.connection_check import recover_failed
 from extensions.geo_labels import label_verified_nodes
@@ -25,6 +25,7 @@ from urlvalidator import isurl
 
 GROUP = "refresh"
 ROOT = Path(__file__).resolve().parents[2]
+RECHECK_CUTOFF = 270 * 60
 
 
 def configure(pc: ProcessConfig) -> None:
@@ -92,14 +93,17 @@ class FullRefresh:
         pc.sites.extend(discover(threads, display))
 
     def prepare(self, proxies, tasks, datasets):
-        # Only the extra remarks previously excluded by SubConverter are relay-only.
-        extra = [n for n in proxies if isinstance(n, dict) and n.get("_relay_only")]
-        proxies = [n for n in proxies if isinstance(n, dict) and not n.get("_relay_only")]
+        # Plain YAML can bypass the converter's return-to-China remark filter.
+        def relay_only(n):
+            return n.get("_relay_only") or "回国" in str(n.get("name", ""))
+
+        extra = [n for n in proxies if isinstance(n, dict) and relay_only(n)]
+        proxies = [n for n in proxies if isinstance(n, dict) and not relay_only(n)]
         log_stage("采集后", proxies, logger.info)
         counts = Counter()
         productive = set()
         for task in tasks:
-            result = [n for n in datasets.get(task.taskid, []) if isinstance(n, dict) and not n.get("_relay_only")]
+            result = [n for n in datasets.get(task.taskid, []) if isinstance(n, dict) and not relay_only(n)]
             urls = set(task.nodes.subscribe_list())
             if task.nodes.uris or task.nodes.proxies:
                 category = "公开单节点"
@@ -122,7 +126,35 @@ class FullRefresh:
         self.stats = counts
         # Fresh and historical records must be tested with the exact same corrected settings.
         fresh = normalize_nodes(proxies, counts)
-        previous = normalize_nodes(self.previous, counts)
+        previous = normalize_nodes([n for n in self.previous if not relay_only(n)], counts)
+        # Read these files outside Process tasks, subscription history and DNS enrichment.
+        dedicated, metrics = [], Counter()
+        if time.monotonic() - self.started <= RECHECK_CUTOFF:
+            try:
+                dedicated = mainland_sources.collect(metrics)
+            except Exception as exc:
+                logger.warning("独立回国源暂不可用（%s），继续原出口检查", type(exc).__name__)
+                metrics["采集异常"] = 1
+        else:
+            metrics["剩余时间不足"] = 1
+        # A public unauthenticated relay can recur in the ordinary pool or snapshot under
+        # a different name. Never blacklist unrelated protocols or authenticated accounts.
+        reserved = {(n["type"], n["server"], n["port"]) for n in dedicated}
+        isolated = normalize_nodes(extra, Counter())
+        extra_ids = {node_identity(n) for n in isolated}
+
+        def publishable(n):
+            if extra_ids and node_identity(n) in extra_ids:
+                return False
+            if n.get("type") in ("http", "socks5") and not (n.get("username") or n.get("password") or n.get("tls")):
+                return (n["type"], n["server"], int(n["port"])) not in reserved
+            return True
+
+        before = len(fresh) + len(previous)
+        fresh = [n for n in fresh if publishable(n)]
+        previous = [n for n in previous if publishable(n)]
+        metrics["普通及历史同节点隔离"] = before - len(fresh) - len(previous)
+        self.report("回国节点独立采集（仅供复测）", metrics)
         merged, recovered = merge_candidates(fresh, previous)
         for node in merged:
             # Neither a channel nor an old snapshot may bypass the live check.
@@ -130,13 +162,12 @@ class FullRefresh:
             node["liveness"] = True
         if merged:
             merged = core_filter(merged, counts, candidates=True)
-        # Upstream changes names and removes duplicates in place. Capture before the Google test.
-        self.relay_pool = [dict(n) for n in merged]
-        if extra:
+        self.relay_pool = dedicated + [dict(n) for n in merged]
+        if isolated:
             try:
-                candidates, _ = merge_candidates(normalize_nodes(extra, Counter()), [])
-                isolated = [{k: v for k, v in n.items() if k not in ("sub", "_relay_only")} for n in candidates]
-                self.relay_pool[:0] = core_filter(isolated, Counter(), candidates=True)
+                candidates, _ = merge_candidates(isolated, [])
+                stripped = [{k: v for k, v in n.items() if k not in ("sub", "_relay_only")} for n in candidates]
+                self.relay_pool[:0] = core_filter(stripped, Counter(), candidates=True)
             except Exception as exc:
                 logger.warning("额外回国候选未通过检查（%s），继续原采集", type(exc).__name__)
         mask_credentials(merged)
@@ -178,7 +209,7 @@ class FullRefresh:
         remaining = [n for n in failed[:checked] if node_identity(n) not in direct_ids]
         # The Actions job has 330 minutes. Keep a margin for the existing conversion,
         # 20-minute client recheck and independent uploads even on slow collection runs.
-        if time.monotonic() - self.started > 270 * 60:
+        if time.monotonic() - self.started > RECHECK_CUTOFF:
             extra, routes, stats = [], {}, {"剩余时间不足，跳过额外复测": 1}
         else:
             extra, routes, stats = mainland.recover(self.relay_pool, remaining, nodes)

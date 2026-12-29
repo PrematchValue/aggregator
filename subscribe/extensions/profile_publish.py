@@ -29,6 +29,8 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                      recheck_rendered=False, recovered_names=frozenset(), cn_routes=None):
     """Keep one conversion path for the full workflow and upstream CLI."""
     from extensions.node_dns import clean_nodes, mappings
+    if any(n.get("_relay_only") or n.get("dialer-proxy") for n in nodes):
+        raise ValueError("检测到临时复测链路，保留原订阅")
     log_stage("出口地区确认后", nodes, logger.info)
     logger.info(f"节点专用 DNS：保留 {len(mappings(nodes))} 个节点服务器域名映射")
     data = {"proxies": clean_nodes(nodes)}
@@ -88,7 +90,9 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 stats = Counter()
                 if target_name == "surge":
                     profile = check_surge(profile, stats, source_nodes=source_nodes, recovered_names=recovered_names,
-                                          cn_names=set(cn_routes or ()))
+                                          cn_names=set(cn_routes or ()),
+                                          dedicated_names={name for name, route in (cn_routes or {}).items()
+                                                           if route.relay.node.get("_relay_only")})
                 else:
                     profile = check_clash(profile, stats, verified=source_nodes if recheck_rendered else None,
                                           recovered_names=recovered_names, cn_routes=cn_routes)
@@ -101,7 +105,8 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     audit += (f"，首测通过={stats['首测通过']}，复测通过={stats['复测通过']}，"
                               f"原参数恢复={stats['原参数恢复']}，本轮未收录={stats['本轮未收录']}")
                 if recheck_rendered:
-                    audit += f"，其中补测收录={stats['补测收录']}，大陆出口另增={stats['大陆收录']}"
+                    audit += (f"，其中补测收录={stats['补测收录']}，大陆出口另增={stats['大陆收录']}，"
+                              f"其中专用源收录={stats['专用源收录']}")
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as summary:

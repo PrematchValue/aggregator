@@ -65,7 +65,7 @@ def snapshot_content(nodes: list[dict]) -> str:
     """Only publish nodes that passed liveness AND egress validation."""
     clean, seen = [], set()
     for node in nodes:
-        if not _valid(node):
+        if not _valid(node) or node.get("_relay_only") or node.get("dialer-proxy"):
             continue
         identity = node_identity(node)
         if identity in seen:

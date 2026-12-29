@@ -21,6 +21,7 @@ from logger import logger
 
 MAX_ACTIVE = 6
 MAX_PATHS = 3
+SOURCE_SECONDS = 90
 DISCOVERY_SECONDS, RECOVERY_SECONDS, FINAL_SECONDS = 240, 720, 240
 SERVICES = (("api.ip.sb", "/geoip"), ("ipwho.is", "/"), ("ipinfo.io", "/json"))
 HINT = re.compile(r"回国|大陆|中国|国内|电信|联通|移动|北京|上海|广东|广州|深圳|江苏|浙江|杭州|"
@@ -58,7 +59,7 @@ class Route:
 
 def _eligible(node, *, target=False):
     kind, host = node.get("type"), str(node.get("server", "")).strip("[]").lower().rstrip(".")
-    if kind not in TRANSIT or node.get("dialer-proxy") or not host:
+    if kind not in TRANSIT or node.get("dialer-proxy") or not host or (target and node.get("_relay_only")):
         return False
     if not (public_ip(host) or host_name(host)) or "%" in host:
         return False
@@ -212,24 +213,36 @@ def _prioritize(nodes):
 
 
 def discover(pool, stats):
-    deadline = time.monotonic() + DISCOVERY_SECONDS
+    # Time spent on a slow external feed must not eat the original discovery budget.
+    dedicated = [n for n in pool if n.get("_relay_only") and _eligible(n)]
+    ordinary = _prioritize([n for n in pool if not n.get("_relay_only")])
     unique = {}
-    candidates = _prioritize(pool)
-    stats["候选总数"] = len(candidates)
-    for start in range(0, len(candidates), 48):
-        if time.monotonic() >= deadline:
-            break
-        batch = candidates[start:start + 48]
-        results = _batch([(node, None) for node in batch], deadline)
-        for node, (info, seconds) in zip(batch, results, strict=True):
-            stats["已查出口"] += int(bool(seconds))
-            if info and info.country == "CN":
-                stats["双重确认大陆"] += 1
-                if info.ip not in unique or seconds < unique[info.ip].seconds:
-                    unique[info.ip] = Relay(node, info, seconds)
-        if len(unique) >= 12 and len({r.exit.carrier for r in unique.values()} - {""}) >= 3:
-            break
-    stats["未查出口"] = len(candidates) - stats["已查出口"]
+    stats["候选总数"] = len(dedicated) + len(ordinary)
+    stats["专用源已查"] = 0
+    for candidates, budget in ((dedicated, SOURCE_SECONDS), (ordinary, DISCOVERY_SECONDS)):
+        deadline = time.monotonic() + budget
+        for start in range(0, len(candidates), 48):
+            if time.monotonic() >= deadline:
+                break
+            if len(unique) >= 12 and len({r.exit.carrier for r in unique.values()} - {""}) >= 3:
+                break
+            batch = candidates[start:start + 48]
+            try:
+                results = _batch([(node, None) for node in batch], deadline)
+            except Exception as exc:
+                logger.warning("跳过异常出口批次（%s），保留已确认结果", type(exc).__name__)
+                stats["异常出口批次"] += 1
+                break
+            for node, (info, seconds) in zip(batch, results, strict=True):
+                stats["已查出口"] += int(bool(seconds))
+                if node.get("_relay_only") and seconds:
+                    stats["专用源已查"] += 1
+                if info and info.country == "CN":
+                    stats["双重确认大陆"] += 1
+                    if info.ip not in unique or seconds < unique[info.ip].seconds:
+                        unique[info.ip] = Relay(node, info, seconds)
+    stats["专用源独立出口"] = sum(bool(r.node.get("_relay_only")) for r in unique.values())
+    stats["未查出口"] = stats["候选总数"] - stats["已查出口"]
     return list(unique.values())
 
 
@@ -315,7 +328,8 @@ def _recover(targets, relays, stats, deadline):
 
 def recover(pool, remaining, existing):
     """Recover only explicit failures. Return clean targets and a separate in-memory route table."""
-    stats = Counter({"两轮未通过": len(remaining), "大陆独立出口": 0, "实际复测节点": 0, "新增": 0})
+    stats = Counter({"两轮未通过": len(remaining), "大陆独立出口": 0, "实际复测节点": 0,
+                     "新增": 0, "其中专用源找回": 0})
     try:
         targets = [n for n in remaining if _eligible(n, target=True)]
         stats["可安全复测"] = len(targets)
@@ -339,6 +353,7 @@ def recover(pool, remaining, existing):
         additions = label_groups(grouped, existing)
         by_name = {node["name"]: routes[node_identity(node)] for node in additions}
         stats["新增"] = len(additions)
+        stats["其中专用源找回"] = sum(bool(route.relay.node.get("_relay_only")) for route in by_name.values())
         return additions, by_name, stats
     except Exception as exc:
         logger.warning("大陆出口复测跳过（%s），保留原流程结果", type(exc).__name__)

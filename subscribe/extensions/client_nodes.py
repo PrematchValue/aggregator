@@ -163,7 +163,11 @@ def _core_test(batch, binary: Path, folder: Path) -> int | None:
 
 def candidate_probes(nodes):
     """Isolate pre-GEO tests from user labels, reserved names and DNS output metadata."""
-    return [dict(n, name=f"probe-{i}") for i, n in enumerate(clean_nodes(nodes))]
+    probes = clean_nodes(nodes)
+    for i, node in enumerate(probes):
+        node.pop("_relay_only", None)
+        node["name"] = f"probe-{i}"
+    return probes
 
 
 def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:

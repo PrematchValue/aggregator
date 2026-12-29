@@ -127,6 +127,8 @@ class ProcessIntegrationTests(unittest.TestCase):
                                        overwrite=False, retry=3, num=4, invisible=True, flexible=False,
                                        special_protocols=True, timeout=5000, url="https://example.org/")
         self.calls = []
+        self.cn_fetch = self.enterContext(patch.object(full.mainland_sources, "_download", return_value=""))
+        self.discover_real = mainland.discover
         self.cn_discover = self.enterContext(patch("extensions.mainland.discover", return_value=[]))
 
     @staticmethod
@@ -330,6 +332,59 @@ class ProcessIntegrationTests(unittest.TestCase):
     def test_incomplete_cf_never_counts_as_failure_for_mainland(self):
         self.exercise(recovery_error=True)
         self.cn_discover.assert_not_called()
+
+    def test_public_return_sources_only_reach_the_hop_and_never_the_outputs(self):
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+        self.cn_fetch.side_effect = lambda path, fmt: "socks5://8.8.4.4:1080#private-label" if fmt == "uri" else ""
+        self.cn_discover.side_effect = self.discover_real
+        real_convert = self.fake_converter
+
+        def convert(binname, artifact):
+            converted = real_convert(binname, artifact)
+            if artifact == "convert_v2ray":
+                folder = self.tmp / "subconverter"
+                (folder / "v2ray.txt").write_text((folder / "proxies.yaml").read_text())
+            return converted
+
+        self.fake_converter = convert
+        observed = []
+
+        def simulate(batch, deadline):
+            results = []
+            for n, via in batch:
+                observed.append((n["server"], via.node["server"] if via else None))
+                if via:
+                    results.append((mainland.Exit("1.1.1.1", "JP"), 1))
+                elif n["server"] == "8.8.4.4":
+                    results.append((mainland.Exit("223.5.5.5", "CN", "电信"), 1))
+                else:
+                    results.append((None, 1))
+            return results
+
+        with patch.object(mainland, "_batch", side_effect=simulate):
+            self.exercise()
+        self.assertEqual(observed[0], ("8.8.4.4", None))
+        self.assertEqual(observed.count(("z.example", "8.8.4.4")), 2)
+        self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
+        groups = dict(self.calls)
+        self.assertEqual(set(groups), {"clash", "clash-smart", "surge", "singbox", "v2ray"})
+        saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"]
+        self.assertEqual([n["server"] for n in saved], ["x.example", "z.example"])
+        report = summary.read_text()
+        for text in ("|专用源已查|1|", "|专用源独立出口|1|", "|其中专用源找回|1|"):
+            self.assertIn(text, report)
+        self.assertEqual(report.count("其中专用源收录=1"), 2)
+        for value in ("8.8.4.4", "223.5.5.5", "private-label", "dialer-proxy",
+                      "_relay_only", "cn-hop-", "回国复测 0", "proxies/countries/CN"):
+            self.assertNotIn(value, str(groups) + report)
+
+    def test_return_source_failure_preserves_regular_recovery_and_publication(self):
+        self.cn_fetch.side_effect = TimeoutError("private-url")
+        self.exercise(recover={"z.example"})
+        groups = dict(self.calls)
+        self.assertIn("z.example", groups["clash"]["clash.yaml"]["content"])
+        self.assertNotIn("private-url", str(groups))
 
     def test_even_if_first_round_is_empty_only_recovered_and_located_nodes_survive(self):
         self.exercise(alive=False, recover={"x.example", "y.example"})
