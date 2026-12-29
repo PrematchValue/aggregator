@@ -185,7 +185,7 @@ class ProcessIntegrationTests(unittest.TestCase):
             raise AssertionError(artifact)
         return True
 
-    def exercise(self, *, alive=True, smart=True, known=True, transport=False):
+    def exercise(self, *, alive=True, smart=True, known=True, transport=False, post_probe=None, sample=None):
         fields = ({"network": "ws", "ws-opts": {"path": "Abc?ed=2048"}, "sni": "edge.example,jp,jp"}
                   if transport else {})
         old = source_files(OLD, LATE)
@@ -209,6 +209,9 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch("pipeline.subprocess.Popen"))
         self.enterContext(patch("extensions.full_refresh.core_filter", side_effect=lambda n, *a, **kw: n))
         self.enterContext(patch("extensions.client_nodes.core_filter", side_effect=lambda n, *a, **kw: n))
+        if post_probe is None:
+            post_probe = lambda nodes, deadline: ["首测通过"] * len(nodes)
+        self.after_conversion = self.enterContext(patch("extensions.connection_check._probe", side_effect=post_probe))
         self.enterContext(patch("pipeline.time.sleep"))
         self.checked = set()
         self.probes = {}
@@ -219,6 +222,8 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch("clash.check", side_effect=check))
         def locate(batch, num_threads):
             selected = [dict(n, name="🇯🇵 日本 001") for n in batch if n["server"] == "x.example" and known]
+            if sample and selected:
+                selected = [dict(sample, name=selected[0]["name"])]
             return selected, {"checked": len(batch), "unknown": len(batch) - len(selected)}
         self.enterContext(patch.object(full, "label_verified_nodes", side_effect=locate))
         self.enterContext(patch("subconverter.convert", side_effect=self.fake_converter))
@@ -233,6 +238,8 @@ class ProcessIntegrationTests(unittest.TestCase):
     def test_full_pipeline_merge_check_geolocate_and_atomic_retirement(self):
         self.exercise()
         self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
+        self.after_conversion.assert_called_once()
+        self.assertEqual([n["server"] for n in self.after_conversion.call_args.args[0]], ["x.example"])
         groups = dict(self.calls)
         self.assertEqual(set(groups), {"clash", "clash-smart", "singbox", "surge"})
         self.assertEqual(set(groups["surge"]), {"surge.conf", "surge-proxy.conf", "surge-node-dns.sgmodule"})
@@ -255,6 +262,53 @@ class ProcessIntegrationTests(unittest.TestCase):
             self.exercise(smart=False)
         self.assertIn("surge", dict(self.calls))
         self.assertTrue(all("flclash-smart.yaml" not in payload for _, payload in self.calls))
+
+    def test_two_unreachable_destinations_do_not_replace_existing_clash_files(self):
+        with self.assertRaises(RuntimeError):
+            self.exercise(post_probe=lambda nodes, deadline: ["两次未通过"] * len(nodes))
+        groups = dict(self.calls)
+        self.assertTrue({"clash", "clash-smart"}.isdisjoint(groups))
+        self.assertIn("surge", groups)
+        self.assertTrue(any("verified-nodes.json" in group for group in groups.values()))
+
+    def test_check_process_failure_preserves_existing_clash_and_smart(self):
+        with self.assertRaises(RuntimeError):
+            self.exercise(post_probe=TimeoutError("no listener"))
+        groups = dict(self.calls)
+        self.assertTrue({"clash", "clash-smart"}.isdisjoint(groups))
+        self.assertIn("surge", groups)
+        self.assertTrue(all("flclash-smart.yaml" not in payload for _, payload in self.calls))
+
+    def test_vmess_sni_and_recovered_source_reach_all_four_artifacts(self):
+        old_converter = self.fake_converter
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+        sample = dict(type="vmess", tls=True, servername="tls.example", server="192.0.2.12", port=443,
+                      uuid="testonly", network="tcp", cipher="auto", alterId=0)
+        def converted(binname, artifact):
+            result = old_converter(binname, artifact)
+            if artifact == "convert_surge":
+                path = self.tmp / "subconverter/surge.conf"
+                path.write_text(path.read_text().replace("trojan, x.example, 443, password=test",
+                                                         "vmess, 192.0.2.12, 443, username=testonly, tls=true"))
+            elif artifact == "convert_clash":
+                path = self.tmp / "subconverter/clash.yaml"
+                doc = yaml.safe_load(path.read_text())
+                del doc["proxies"][0]["servername"]
+                path.write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False))
+            return result
+
+        self.fake_converter = converted
+        self.exercise(post_probe=[["两次未通过"], ["首测通过"]], sample=sample)
+        groups = dict(self.calls)
+        for key in ("surge.conf", "surge-proxy.conf"):
+            self.assertIn("sni=tls.example", groups["surge"][key]["content"])
+        for fmt in ("clash", "clash-smart"):
+            proxy = yaml.safe_load(groups[fmt][fmt + ".yaml"]["content"])["proxies"][0]
+            self.assertEqual(proxy, dict(sample, name="🇯🇵 日本 001"))
+        self.assertIn("VMess SNI 补回=1", summary.read_text())
+        self.assertIn("原参数恢复=1", summary.read_text())
+        self.assertNotIn("testonly", summary.read_text())
 
     def test_repaired_settings_used_for_live_probe_snapshot_and_final_clients(self):
         old_converter = self.fake_converter

@@ -25,7 +25,8 @@ DATA_BASE = os.path.join(PATH, "data")
 
 def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access_token, *,
                      shared=None, geo_rename=True, list_only_profile=False,
-                     ignore_default_filters=False, retire_legacy=False, require_primary=False):
+                     ignore_default_filters=False, retire_legacy=False, require_primary=False,
+                     recheck_rendered=False):
     """Keep one conversion path for the full workflow and upstream CLI."""
     from extensions.node_dns import clean_nodes, mappings
     log_stage("出口地区确认后", nodes, logger.info)
@@ -44,6 +45,9 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
     with open(supplier, "w+", encoding="utf8") as f:
         yaml.add_representer(clash.QuotedStr, clash.quoted_scalar)
         yaml.dump(data, f, allow_unicode=True)
+        # Use the exact converter input with plain, YAML-safe scalar types.
+        f.seek(0)
+        source_nodes = yaml.safe_load(f)["proxies"]
 
     if os.path.exists(generate_conf) and os.path.isfile(generate_conf):
         os.remove(generate_conf)
@@ -82,13 +86,18 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     profile = rendered.read()
                 # Validate each platform independently before constructing groups or DNS references.
                 stats = Counter()
-                check = check_surge if target_name == "surge" else check_clash
-                profile = check(profile, stats)
+                if target_name == "surge":
+                    profile = check_surge(profile, stats, source_nodes=source_nodes)
+                else:
+                    profile = check_clash(profile, stats, verified=source_nodes if recheck_rendered else None)
                 audit = (f"{target_name} 节点格式检查：字段修正={stats['字段修正']}，"
                          f"字段异常剔除={stats['字段异常剔除']}，内核解析剔除={stats['内核解析剔除']}，"
                          f"保留={stats['保留']}")
                 if target_name == "surge":
-                    audit += f"（剔除项中 SS 加密方式异常={stats['SS 加密方式异常']}）"
+                    audit += f"，VMess SNI 补回={stats['VMess SNI 补回']}，SS 加密方式异常={stats['SS 加密方式异常']}"
+                elif recheck_rendered:
+                    audit += (f"，首测通过={stats['首测通过']}，复测通过={stats['复测通过']}，"
+                              f"原参数恢复={stats['原参数恢复']}，本轮未收录={stats['本轮未收录']}")
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as summary:

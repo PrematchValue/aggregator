@@ -151,4 +151,5 @@ class FullRefresh:
             raise RuntimeError("无法确认出口地区，保留上次订阅和快照")
         self.shared["verified-nodes.json"] = {"content": snapshot_content(nodes)}
         publish_profiles(nodes, self.group.targets, converter, self.username, self.gist_id, self.token,
-                         shared=self.shared, retire_legacy=self.retire_legacy, require_primary=True)
+                         shared=self.shared, retire_legacy=self.retire_legacy,
+                         require_primary=True, recheck_rendered=True)

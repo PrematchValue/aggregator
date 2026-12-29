@@ -7,6 +7,7 @@ It never edits proxy endpoints, DNS, subscription data, or converted rules.
 from __future__ import annotations
 
 import re
+from itertools import zip_longest
 
 import yaml
 
@@ -57,6 +58,7 @@ REGIONS = (
 SPECIAL = "特殊节点"
 SPECIAL_AUTO = "特殊自动"
 FALLBACK = "故障转移"
+BACKUP = "备用测速"
 TEST_URL = "https://www.gstatic.com/generate_204"
 
 
@@ -70,7 +72,7 @@ def region_of(name: str) -> str:
 def build_members(names: list[str]) -> tuple[list[str], dict[str, list[str]]]:
     if not names or len(names) != len(set(names)):
         raise ValueError("empty or duplicate proxy names")
-    if any(n in ICONS or n in {"DIRECT", "REJECT", "国内直连"} for n in names):
+    if any(n in ICONS or n in {"DIRECT", "REJECT", "国内直连", BACKUP} for n in names):
         raise ValueError("proxy name conflicts with policy group")
     by_region: dict[str, list[str]] = {group: [] for group, _ in REGIONS}
     by_region[SPECIAL] = []
@@ -107,13 +109,43 @@ def fallback_members(enabled: list[str]) -> list[str]:
     return [SPECIAL_AUTO if name == SPECIAL else name for name in enabled]
 
 
-def groups_for_clash(names: list[str]) -> list[dict]:
+def _backup_members(entries):
+    """Small on-device test group. Never rank mobile routes by a CI runner's RTT."""
+    types = {"http": "http", "https": "http", "socks5": "socks5",
+             "socks5-tls": "socks5", "hysteria2": "hysteria2"}
+    families, seen = {}, set()
+    for name, kind, server in entries:
+        family = types.get(kind.lower())
+        key = family, server.lower().strip("[]")
+        if not family or not server or key in seen or re.search(r"[,=\r\n]", name):
+            continue
+        seen.add(key)
+        regions = families.setdefault(family, {})
+        regions.setdefault(region_of(name), []).append(name)
+
+    def interleave(buckets):
+        return [name for turn in zip_longest(*buckets) for name in turn if name]
+
+    # Keep the Surge declaration short and limit work on mobile. The regular
+    # regions still expose every eligible node, including the rest of these hosts.
+    return interleave(interleave(regions.values()) for regions in families.values())[:24]
+
+
+def _with_backup(name, choices, backup):
+    if not backup or name == "漏网之鱼":
+        return choices
+    pos = len(choices) - int(choices[-1] == "国内直连")
+    return [*choices[:pos], BACKUP, *choices[pos:]]
+
+
+def groups_for_clash(names: list[str], *, backup=()) -> list[dict]:
     enabled, by_region = build_members(names)
-    groups = [{"name": "节点选择", "type": "select", "proxies": [FALLBACK, *enabled],
+    groups = [{"name": "节点选择", "type": "select", "proxies": _with_backup("节点选择", [FALLBACK, *enabled], backup),
                "icon": icon_url("节点选择")}]
     for name in SERVICES:
+        choices = service_choices(name, enabled, "国内直连", with_fallback=True)
         groups.append({"name": name, "type": "select",
-                       "proxies": service_choices(name, enabled, "国内直连", with_fallback=True),
+                       "proxies": _with_backup(name, choices, backup),
                        "icon": icon_url(name)})
     for name in enabled:
         group = {"name": name, "type": "select", "proxies": by_region[name],
@@ -122,6 +154,9 @@ def groups_for_clash(names: list[str]) -> list[dict]:
             group.update(type="url-test", url=TEST_URL,
                          interval=600, tolerance=50, lazy=True)
         groups.append(group)
+    if backup:
+        groups.append({"name": BACKUP, "type": "url-test", "proxies": backup, "url": TEST_URL,
+                       "interval": 300, "tolerance": 50, "lazy": True, "icon": icon_url(FALLBACK)})
     if SPECIAL in enabled:
         groups.append({"name": SPECIAL_AUTO, "type": "url-test",
                        "proxies": by_region[SPECIAL], "url": TEST_URL,
@@ -200,7 +235,8 @@ def _clash_layout(text: str) -> str:
     names = [p.get("name") for p in proxies if isinstance(p, dict)]
     if len(names) != len(proxies) or not all(isinstance(n, str) and n for n in names):
         raise ValueError("invalid Clash proxy name")
-    result = _replace_yaml_root_group(text, groups_for_clash(names))
+    backup = _backup_members((p["name"], p.get("type", ""), p.get("server", "")) for p in proxies)
+    result = _replace_yaml_root_group(text, groups_for_clash(names, backup=backup))
     result = _add_clash_direct_alias(result)
     changed = yaml.safe_load(result)
     changed_proxies = changed.get("proxies", changed.get("Proxy"))
@@ -225,21 +261,23 @@ def _surge_layout(text: str) -> str:
     if not proxy or not any(n == "rule" for n, _, _ in sections):
         raise ValueError("Surge profile lacks [Proxy] or [Rule]")
     entries = text[proxy[0]:proxy[1]].splitlines()[1:]
-    names = []
+    names, candidates = [], []
     for line in entries:
         if not line.strip() or line.lstrip().startswith(("#", ";")):
             continue
-        matched = re.match(r"\s*([^=\r\n]+?)\s*=\s*([A-Za-z][\w-]*)\s*,", line)
+        matched = re.match(r"\s*([^=\r\n]+?)\s*=\s*([A-Za-z][\w-]*)\s*,\s*([^,]*)", line)
         if matched:
             names.append(matched.group(1).strip())
+            candidates.append((names[-1], matched[2], matched[3].strip()))
     enabled, _ = build_members(names)
+    backup = _backup_members(candidates)
+    main = _with_backup("节点选择", [FALLBACK, *enabled], backup)
     icon = lambda name: f"icon-url={icon_url(name)}"
     group_lines = ["[Proxy Group]",
-                   "节点选择 = select, " + ", ".join([FALLBACK, *enabled, icon("节点选择")])]
-    group_lines.extend(
-        f"{name} = select, {', '.join(service_choices(name, enabled, '国内直连', with_fallback=True))}, {icon(name)}"
-        for name in SERVICES
-    )
+                   "节点选择 = select, " + ", ".join([*main, icon("节点选择")])]
+    for name in SERVICES:
+        choices = service_choices(name, enabled, "国内直连", with_fallback=True)
+        group_lines.append(f"{name} = select, {', '.join(_with_backup(name, choices, backup))}, {icon(name)}")
     for name in enabled:
         if name == SPECIAL:
             excluded = "|".join([*(prefix for _, prefix in REGIONS), "国内直连$"])
@@ -252,6 +290,9 @@ def _surge_layout(text: str) -> str:
         if name == SPECIAL:
             group_lines.append(f"{SPECIAL_AUTO} = smart, include-all-proxies=true, "
                                f"policy-regex-filter={pattern}, hidden=1, {icon(SPECIAL_AUTO)}")
+    if backup:
+        group_lines.append(f"{BACKUP} = url-test, {', '.join(backup)}, url={TEST_URL}, "
+                           f"interval=300, tolerance=50, {icon(FALLBACK)}")
     group_lines.append(f"{FALLBACK} = fallback, {', '.join(fallback_members(enabled))}, "
                        f"url={TEST_URL}, interval=600, hidden=1, "
                        f"no-alert=1, {icon(FALLBACK)}")

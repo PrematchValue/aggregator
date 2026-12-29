@@ -6,6 +6,7 @@ policy, traffic rule or policy group must never appear as an airport node.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 
 from extensions.client_nodes import SurgeSSMethodError, server_name, validate_surge_ss, ws_path
@@ -42,7 +43,38 @@ def _fields(text: str) -> list[str]:
     return fields
 
 
-def _policy(protocol: str, params: str) -> str:
+def _vmess_key(name, host, port, uuid):
+    return (str(name).strip(), str(host).strip("[]").lower(), str(port), str(uuid).lower())
+
+
+def _vmess_names(nodes):
+    """SubConverter can omit the TLS name when a VMess endpoint is an IP."""
+    names = {}
+    for node in nodes:
+        if node.get("type") != "vmess" or not node.get("uuid"):
+            continue
+        key = _vmess_key(node.get("name"), node.get("server"), node.get("port"), node["uuid"])
+        if key in names:
+            names[key] = None  # Never resolve an ambiguous match by order.
+            continue
+        names[key] = None
+        if node.get("tls") is not True:
+            continue
+        try:
+            value = server_name(node.get("servername") or node.get("sni"))
+            if value.lower() == "off" or (node.get("sni") and value != node["sni"]):
+                continue
+            value = value.removesuffix(".").encode("idna").decode("ascii")
+        except (TypeError, ValueError):
+            continue
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            names[key] = value
+    return names
+
+
+def _policy(protocol: str, params: str, *, name="", tls_names=None, stats=None) -> str:
     fields = _fields(params)
     if len(fields) < 2 or not fields[0] or re.search(r'[,\s\x00-\x1f\x7f]', fields[0]):
         raise ValueError("server")
@@ -85,11 +117,19 @@ def _policy(protocol: str, params: str) -> str:
         i += 1
     if protocol == "ss":
         validate_surge_ss(options.get("encrypt-method", ""), options.get("password", ""))
+    if (protocol == "vmess" and tls_names and "sni" not in options
+            and options.get("tls", "").lower() == "true" and options.get("username")):
+        key = _vmess_key(name, fields[0], fields[1], options["username"])
+        if host := tls_names.get(key):
+            fields.append("sni=" + host)
+            changed = True
+            stats["VMess SNI 补回"] += 1
     return ", ".join(fields) if changed else params
 
 
-def check_surge(profile, stats):
+def check_surge(profile, stats, *, source_nodes=()):
     """Isolate invalid proxies before building policy groups and the policy-path file."""
+    tls_names = _vmess_names(source_nodes)
     inside, sections, kept = False, 0, 0
     output = []
     for original in profile.splitlines(keepends=True):
@@ -106,7 +146,7 @@ def check_surge(profile, stats):
             try:
                 if not m or m[2].lower() not in PROXY_TYPES:
                     raise ValueError("policy")
-                params = _policy(m[2].lower(), m[3])
+                params = _policy(m[2].lower(), m[3], name=m[1], tls_names=tls_names, stats=stats)
             except ValueError as exc:
                 stats["字段异常剔除"] += 1
                 if isinstance(exc, SurgeSSMethodError):
