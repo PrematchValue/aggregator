@@ -571,8 +571,9 @@ class AirPort:
     ) -> list[dict[str, object]]:
         source = nodes if isinstance(nodes, NodeInput) else self.nodes
         collected = []
-        chars = utils.random_chars(length=3, punctuation=False)
-        artifact = f"{self.name}-{chars}"
+
+        def next_artifact(kind: str) -> str:
+            return f"import-{os.getpid()}-{os.urandom(10).hex()}-{kind}"
 
         for url in source.subscribe_list():
             text = self._fetch_text(url, retry)
@@ -584,7 +585,7 @@ class AirPort:
             collected.extend(
                 self.decode(
                     text=text,
-                    artifact=f"{artifact}-sub",
+                    artifact=next_artifact("sub"),
                     program=bin_name,
                     ignore=ignore_exclude,
                     special=special_protocols,
@@ -597,7 +598,7 @@ class AirPort:
             collected.extend(
                 self.decode(
                     text="\n".join(source.uris),
-                    artifact=f"{artifact}-uri",
+                    artifact=next_artifact("uri"),
                     program=bin_name,
                     ignore=ignore_exclude,
                     special=special_protocols,
@@ -805,52 +806,33 @@ class AirPort:
             ):
                 text = base64.b64encode(text.encode(encoding="UTF8")).decode(encoding="UTF8")
 
-            try:
-                with open(v2ray_file, "w+", encoding="UTF8") as f:
-                    f.write(text)
-                    f.flush()
-            except:
-                if os.path.exists(v2ray_file):
-                    os.remove(v2ray_file)
-
-                logger.error(f"save file failed, artifact: {artifact}")
-                traceback.print_exc()
-
             generate_conf = os.path.join(PATH, "subconverter", "generate.ini")
             relay_filter = (subconverter.relay_filter() if not ignore and
                             os.getenv("AGGREGATOR_CN_RELAYS") == "1" else "")
-            success = subconverter.generate_conf(
-                generate_conf,
-                artifact,
-                f"{artifact}.txt",
-                f"{artifact}.yaml",
-                "clash",
-                True,
-                True,
-                ignore,
-                discovery_exclude=relay_filter,
-            )
-            if not success:
-                logger.error("cannot generate subconverter config file")
-                os.remove(v2ray_file)
-                return []
-
-            time.sleep(random.random())
-            success = subconverter.convert(binname=program, artifact=artifact)
-            logger.info(f"subconverter completed, artifact: [{artifact}]\tsuccess=[{success}]")
-
-            os.remove(v2ray_file)
-            if not success:
-                return []
-
-            document = ""
             try:
+                with open(v2ray_file, "w", encoding="utf8") as f:
+                    f.write(text)
+                if not subconverter.generate_conf(
+                    generate_conf, artifact, f"{artifact}.txt", f"{artifact}.yaml", "clash",
+                    True, True, ignore, discovery_exclude=relay_filter,
+                ):
+                    logger.error("cannot generate subconverter config file")
+                    return []
+                if not subconverter.convert(binname=program, artifact=artifact, cleanup=True):
+                    return []
                 with open(clash_file, "r", encoding="utf8", errors="ignore") as reader:
-                    document = reader.read()
+                    nodes = load_nodes(reader.read())
+            except OSError as exc:
+                logger.warning("跳过转换异常的订阅（%s）", type(exc).__name__)
+                return []
             finally:
-                if os.path.exists(clash_file):
-                    os.remove(clash_file)
-            nodes = load_nodes(document)
+                for temporary in (v2ray_file, clash_file):
+                    try:
+                        os.remove(temporary)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        logger.warning("清理转换文件失败（%s）", type(exc).__name__)
             if relay_filter:
                 for node in nodes:
                     if isinstance(node, dict) and "回国" in str(node.get("name", "")):

@@ -236,8 +236,7 @@ def aggregate(args: argparse.Namespace) -> None:
 
     logger.info(f"start generate subscribes information, tasks: {len(tasks)}")
     generate_conf = os.path.join(PATH, "subconverter", "generate.ini")
-    if os.path.exists(generate_conf) and os.path.isfile(generate_conf):
-        os.remove(generate_conf)
+    subconverter.clear_conf(generate_conf)
 
     if getattr(args, "geo_rename", False):
         os.environ["AGGREGATOR_CAPTURE_NODE_DNS"] = "1"
