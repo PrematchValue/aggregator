@@ -18,7 +18,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "subscribe"))
 from extensions import client_nodes, connection_check as live, mainland
-from extensions.profile_layout import BACKUP, FALLBACK, TEST_URL, apply_profile_layout
+from extensions.profile_layout import FALLBACK, TEST_URL, apply_profile_layout
 from extensions.smart_profiles import derive_smart_profile
 from extensions.surge_provider import check_surge, proxy_lines_only
 
@@ -307,37 +307,35 @@ class RecheckTests(unittest.TestCase):
             self.assertNotIn("dialer-proxy", samples[1])
 
 
-class ClientBackupTests(unittest.TestCase):
-    def test_manual_only_balanced_and_identical_in_both_clash_variants(self):
-        nodes = [node(i, "http") for i in range(1, 50)]
-        nodes += [node(50, "hysteria2", name="🇹🇼 台湾 001"), node(51, "socks5", name="🇭🇰 香港 001"),
-                  node(52, "http", name="🇺🇸 美国 001"), node(53, "vmess"), node(54, "ss")]
+class ClientRegionTests(unittest.TestCase):
+    def test_mixed_protocols_stay_in_regions_and_fallback_in_both_clash_variants(self):
+        nodes = [node(1, "http"), node(2, "hysteria2", name="🇹🇼 台湾 001"),
+                 node(3, "socks5", name="🇭🇰 香港 001"), node(4, "vmess"), node(5, "ss")]
         regular = apply_profile_layout(profile(nodes), "clash")
-        for text in (regular, derive_smart_profile(regular, "clash-smart")):
+        regions = ["香港节点", "台湾节点", "日本节点"]
+        for text, kind in ((regular, "url-test"), (derive_smart_profile(regular, "clash-smart"), "smart")):
             doc = yaml.safe_load(text)
             self.assertEqual(doc["proxies"][:-1], nodes)
             groups = {g["name"]: g for g in doc["proxy-groups"]}
-            backup = groups[BACKUP]
-            self.assertEqual(backup["type"], "url-test")
-            self.assertEqual(backup["url"], TEST_URL)
-            self.assertEqual(len(backup["proxies"]), 24)
-            self.assertTrue({n["name"] for n in nodes[49:52]} <= set(backup["proxies"]))
-            self.assertNotIn(nodes[-1]["name"], backup["proxies"])
-            self.assertNotIn(nodes[-2]["name"], backup["proxies"])
-            self.assertNotIn(BACKUP, groups[FALLBACK]["proxies"])
-            self.assertIn(BACKUP, groups["节点选择"]["proxies"])
-            self.assertEqual(groups["节点选择"]["proxies"][0], FALLBACK)
+            self.assertNotIn("备用测速", text)
+            self.assertEqual(groups["节点选择"]["proxies"], [FALLBACK, *regions])
+            self.assertEqual(groups[FALLBACK]["proxies"], regions)
+            self.assertTrue(groups[FALLBACK]["hidden"])
+            for region, indices in zip(regions, ([2], [1], [0, 3, 4])):
+                self.assertEqual(groups[region]["type"], kind)
+                self.assertEqual(groups[region]["proxies"], [nodes[i]["name"] for i in indices])
             self.assertEqual(groups["交易所"]["proxies"][0], "台湾节点")
             self.assertEqual(groups["苹果服务"]["proxies"][0], "国内直连")
             self.assertEqual(groups["漏网之鱼"]["proxies"], ["节点选择", "国内直连"])
 
-    def test_surge_aliases_and_no_group_leaking_to_provider(self):
+    def test_surge_preserves_regional_smart_fallback_and_provider(self):
         lines = ["🇯🇵 日本 001 = https, a.example, 443", "🇯🇵 日本 002 = socks5-tls, b.example, 443",
                  "🇯🇵 日本 003 = hysteria2, c.example, 443, password=test",
                  "🇯🇵 日本 004 = http, a.example, 8443", "🇯🇵 日本 005 = vmess, z.example, 443"]
         output = apply_profile_layout(surge(*lines), "surge")
-        self.assertIn("备用测速 = url-test, 🇯🇵 日本 001, 🇯🇵 日本 002, 🇯🇵 日本 003, url=" + TEST_URL, output)
-        self.assertIn("节点选择 = select, 故障转移, 日本节点, 备用测速,", output)
-        self.assertIn("谷歌服务 = select, 日本节点, 故障转移, 备用测速, 国内直连,", output)
+        self.assertNotIn("备用测速", output)
+        self.assertIn("节点选择 = select, 故障转移, 日本节点, icon-url=", output)
+        self.assertIn("谷歌服务 = select, 日本节点, 故障转移, 国内直连, icon-url=", output)
+        self.assertIn("日本节点 = smart, include-all-proxies=true, policy-regex-filter=^🇯🇵 日本 ", output)
+        self.assertIn("故障转移 = fallback, 日本节点, url=" + TEST_URL + ", interval=600, hidden=1,", output)
         self.assertEqual(proxy_lines_only(output), "\n".join(lines) + "\n")
-        self.assertNotIn(BACKUP, apply_profile_layout(surge(lines[-1]), "surge"))
