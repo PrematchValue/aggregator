@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "subscribe"))
 import process
 import workflow
 from crawl import helpers
-from extensions import full_refresh as full, profile_publish as output, subscription_history as history
+from extensions import full_refresh as full, profile_publish as output, subscription_history as history, mainland
 from extensions.verified_nodes import snapshot_content
 
 CONF = ROOT / "subscribe/extensions/refresh.json"
@@ -127,6 +127,7 @@ class ProcessIntegrationTests(unittest.TestCase):
                                        overwrite=False, retry=3, num=4, invisible=True, flexible=False,
                                        special_protocols=True, timeout=5000, url="https://example.org/")
         self.calls = []
+        self.cn_discover = self.enterContext(patch("extensions.mainland.discover", return_value=[]))
 
     @staticmethod
     def public_page(url, **kw):
@@ -270,6 +271,7 @@ class ProcessIntegrationTests(unittest.TestCase):
         summary = self.tmp / "summary.md"
         self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
         self.exercise(recover={"z.example"})
+        self.cn_discover.assert_not_called()
         self.second.assert_called_once()
         self.assertTrue(self.second.call_args.kwargs["recovery"])
         self.assertEqual([n["server"] for n in self.second.call_args.args[0]], ["z.example"])
@@ -291,6 +293,43 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.assertIn("|其中补测且出口确认|1|", report)
         self.assertEqual(report.count("其中补测收录=1"), 2)
         self.assertNotIn("z.example", report)
+
+    def test_mainland_success_keeps_primary_and_only_exports_the_final_node(self):
+        relay = mainland.Relay(node("relay.example"), mainland.Exit("8.8.8.8", "CN", "联通"), 1)
+        self.cn_discover.return_value = [relay]
+        target = mainland.Exit("1.1.1.1", "JP")
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+
+        def simulate(batch, deadline):
+            for item, via in batch:
+                self.assertEqual(item["server"], "z.example" if via else "relay.example")
+            return [(target if via else relay.exit, 1) for _, via in batch]
+
+        with patch.object(mainland, "_batch", side_effect=simulate) as test:
+            self.exercise()
+        self.assertEqual(test.call_count, 3)
+        self.assertCountEqual([n["server"] for n in self.cn_discover.call_args.args[0]],
+                              ["x.example", "y.example", "z.example"])
+        self.assertEqual([n["server"] for n in self.after_conversion.call_args.args[0]], ["x.example"])
+        groups = dict(self.calls)
+        for fmt in ("clash", "clash-smart"):
+            doc = yaml.safe_load(groups[fmt][fmt + ".yaml"]["content"])
+            self.assertEqual([n["server"] for n in doc["proxies"][:-1]], ["x.example", "z.example"])
+            japan = next(g for g in doc["proxy-groups"] if g["name"] == "日本节点")
+            self.assertEqual(japan["proxies"], ["🇯🇵 日本 001", "🇯🇵 日本 002"])
+            self.assertEqual("rule-providers" in doc, fmt == "clash-smart")
+        self.assertIn("🇯🇵 日本 002 = trojan, z.example", groups["surge"]["surge-proxy.conf"]["content"])
+        saved = json.loads(groups["clash"]["verified-nodes.json"]["content"])["nodes"]
+        self.assertEqual([n["server"] for n in saved], ["x.example", "z.example"])
+        report = summary.read_text()
+        self.assertEqual(report.count("大陆出口另增=1"), 2)
+        for secret in ("relay.example", "8.8.8.8", "dialer-proxy", "cn-hop-"):
+            self.assertNotIn(secret, str(groups) + report)
+
+    def test_incomplete_cf_never_counts_as_failure_for_mainland(self):
+        self.exercise(recovery_error=True)
+        self.cn_discover.assert_not_called()
 
     def test_even_if_first_round_is_empty_only_recovered_and_located_nodes_survive(self):
         self.exercise(alive=False, recover={"x.example", "y.example"})

@@ -122,6 +122,33 @@ def sync_exports(root: Path = ROOT, *, check: bool = False) -> int:
     return changed
 
 
+def smart_rules(policies, root: Path = ROOT):
+    """Build compact Mihomo rules in exactly the shared registry's order."""
+    providers, rules = {}, []
+    if "GitHub" not in policies:
+        raise ValueError("missing GitHub download policy")
+    for entry in registry(root):
+        path, group = entry["ruleset"], entry["group"]
+        policy = "国内直连" if group == "DIRECT" else group
+        if policy != "REJECT" and policy not in policies:
+            raise ValueError(f"missing ruleset policy: {policy}")
+        if path.startswith("[]"):
+            kind = "MATCH" if path == "[]FINAL" else "GEOIP,CN"
+            rules.append(f"{kind},{policy}")
+            continue
+        tag = tag_for(path)
+        read_rules(path, root)
+        providers[tag] = {
+            "type": "http", "behavior": "classical", "format": "text",
+            "url": RAW_BASE + path, "path": f"./ruleset/aggregator/{tag}.list",
+            "interval": INTERVAL, "proxy": "GitHub",
+        }
+        rules.append(f"RULE-SET,{tag},{policy}")
+    if not providers or rules[-2:] != ["GEOIP,CN,国内直连", "MATCH,漏网之鱼"]:
+        raise ValueError("incomplete Smart rule registry")
+    return providers, rules
+
+
 def _surge_rule_lines(items: list[dict[str, str]]) -> list[str]:
     lines = []
     for entry in items:

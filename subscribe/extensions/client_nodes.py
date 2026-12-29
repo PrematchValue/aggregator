@@ -94,6 +94,7 @@ def normalize_nodes(entries, stats: Counter) -> list[dict]:
             if not isinstance(entry, dict):
                 raise ValueError("node")
             node = dict(entry)
+            node.pop("dialer-proxy", None)
             if not isinstance(node.get("server"), str) or not node["server"] or re.search(
                     r"[,\s\x00-\x1f\x7f]", node["server"]):
                 raise ValueError("server")
@@ -185,7 +186,7 @@ def core_filter(nodes, stats: Counter, *, candidates=False) -> list[dict]:
     raise ValueError("无节点通过 Mihomo 配置检查")
 
 
-def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset()) -> str:
+def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset(), cn_routes=None) -> str:
     """Prune before policy generation. Smart inherits this exact same checked proxy block."""
     doc = yaml.safe_load(profile)
     if not isinstance(doc, dict) or ("proxies" in doc) == ("Proxy" in doc):
@@ -200,7 +201,7 @@ def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=
     kept = core_filter(nodes, stats)
     if verified is not None:
         from extensions.connection_check import recheck
-        kept = recheck(kept, verified, stats, recovered_names=recovered_names)
+        kept = recheck(kept, verified, stats, recovered_names=recovered_names, cn_routes=cn_routes)
         if stats["原参数恢复"]:
             kept = core_filter(kept, stats)
     stats["保留"] = len(kept)

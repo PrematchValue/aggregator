@@ -817,6 +817,8 @@ class AirPort:
                 traceback.print_exc()
 
             generate_conf = os.path.join(PATH, "subconverter", "generate.ini")
+            relay_filter = (subconverter.relay_filter() if not ignore and
+                            os.getenv("AGGREGATOR_CN_RELAYS") == "1" else "")
             success = subconverter.generate_conf(
                 generate_conf,
                 artifact,
@@ -826,6 +828,7 @@ class AirPort:
                 True,
                 True,
                 ignore,
+                discovery_exclude=relay_filter,
             )
             if not success:
                 logger.error("cannot generate subconverter config file")
@@ -848,6 +851,10 @@ class AirPort:
                 if os.path.exists(clash_file):
                     os.remove(clash_file)
             nodes = load_nodes(document)
+            if relay_filter:
+                for node in nodes:
+                    if isinstance(node, dict) and "回国" in str(node.get("name", "")):
+                        node["_relay_only"] = True
         else:
             nodes = load_nodes(text)
 

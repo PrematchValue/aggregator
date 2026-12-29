@@ -26,7 +26,7 @@ DATA_BASE = os.path.join(PATH, "data")
 def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access_token, *,
                      shared=None, geo_rename=True, list_only_profile=False,
                      ignore_default_filters=False, retire_legacy=False, require_primary=False,
-                     recheck_rendered=False, recovered_names=frozenset()):
+                     recheck_rendered=False, recovered_names=frozenset(), cn_routes=None):
     """Keep one conversion path for the full workflow and upstream CLI."""
     from extensions.node_dns import clean_nodes, mappings
     log_stage("出口地区确认后", nodes, logger.info)
@@ -87,10 +87,11 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 # Validate each platform independently before constructing groups or DNS references.
                 stats = Counter()
                 if target_name == "surge":
-                    profile = check_surge(profile, stats, source_nodes=source_nodes, recovered_names=recovered_names)
+                    profile = check_surge(profile, stats, source_nodes=source_nodes, recovered_names=recovered_names,
+                                          cn_names=set(cn_routes or ()))
                 else:
                     profile = check_clash(profile, stats, verified=source_nodes if recheck_rendered else None,
-                                          recovered_names=recovered_names)
+                                          recovered_names=recovered_names, cn_routes=cn_routes)
                 audit = (f"{target_name} 节点格式检查：字段修正={stats['字段修正']}，"
                          f"字段异常剔除={stats['字段异常剔除']}，内核解析剔除={stats['内核解析剔除']}，"
                          f"保留={stats['保留']}")
@@ -100,7 +101,7 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     audit += (f"，首测通过={stats['首测通过']}，复测通过={stats['复测通过']}，"
                               f"原参数恢复={stats['原参数恢复']}，本轮未收录={stats['本轮未收录']}")
                 if recheck_rendered:
-                    audit += f"，其中补测收录={stats['补测收录']}"
+                    audit += f"，其中补测收录={stats['补测收录']}，大陆出口另增={stats['大陆收录']}"
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as summary:

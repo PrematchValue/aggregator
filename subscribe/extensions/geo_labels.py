@@ -52,7 +52,6 @@ def label_verified_nodes(proxies, num_threads=24, chunk_size=32):
     from location import ISO_TO_CHINESE, batch_query, locate_by_ipinfo
 
     grouped = defaultdict(list)
-    failures = 0
     step = max(1, min(int(chunk_size), 64))
     for index in range(0, len(proxies), step):
         batch = [copy.deepcopy(p) for p in proxies[index:index + step]]
@@ -69,17 +68,27 @@ def label_verified_nodes(proxies, num_threads=24, chunk_size=32):
             if (not getattr(result, "success", False) or not isinstance(node, dict)
                     or not country or getattr(info, "is_cdn", False)):
                 continue
-            clean = {key: value for key, value in node.items() if key not in META and not str(key).startswith("_")}
-            if clean.get("server") and clean.get("port") and clean.get("type"):
-                from extensions.node_dns import KEY, metadata
-                if dns_hint := metadata(node):
-                    clean[KEY] = dns_hint
-                grouped[country].append(clean)
+            if node.get("server") and node.get("port") and node.get("type"):
+                grouped[country].append(node)
+    output = label_groups(grouped)
+    return output, {"checked": len(proxies), "kept": len(output), "unknown": len(proxies) - len(output)}
+
+
+def label_groups(grouped, existing=()):
+    """Append confirmed countries without changing any previously assigned label."""
+    from location import ISO_TO_CHINESE
+    from extensions.node_dns import KEY, metadata
+
     output = []
     ordered_countries = sorted(grouped, key=lambda code: (ORDER.index(code) if code in ORDER else len(ORDER), code))
     for code in ordered_countries:
         name = ISO_TO_CHINESE[code]
-        for index, node in enumerate(sorted(grouped[code], key=_fingerprint), 1):
-            node["name"] = f"{_flag(code)} {name} {index:03d}"
-            output.append(node)
-    return output, {"checked": len(proxies), "kept": len(output), "unknown": len(proxies) - len(output)}
+        prefix = f"{_flag(code)} {name} "
+        start = 1 + sum(n["name"].startswith(prefix) for n in existing)
+        for index, node in enumerate(sorted(grouped[code], key=_fingerprint), start):
+            clean = {key: value for key, value in node.items() if key not in META and not str(key).startswith("_")}
+            if dns_hint := metadata(node):
+                clean[KEY] = dns_hint
+            clean["name"] = f"{prefix}{index:03d}"
+            output.append(clean)
+    return output

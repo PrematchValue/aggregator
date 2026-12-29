@@ -219,7 +219,8 @@ class MihomoTests(unittest.TestCase):
             self.assertEqual(len(doc["proxies"]), 2)
             self.assertNotIn("美国节点", body)
             self.assertEqual(doc["dns"], {"enable": True})
-            self.assertEqual(doc["rules"], ["MATCH,漏网之鱼"])
+        self.assertEqual(yaml.safe_load(standard)["rules"], ["MATCH,漏网之鱼"])
+        self.assertEqual(yaml.safe_load(smart)["rules"][-2:], ["GEOIP,CN,国内直连", "MATCH,漏网之鱼"])
         self.assertEqual(yaml.safe_load(standard)["proxies"], yaml.safe_load(smart)["proxies"])
 
     def test_empty_clash_is_rejected(self):

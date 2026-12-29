@@ -127,9 +127,12 @@ def _policy(protocol: str, params: str, *, name="", tls_names=None, stats=None) 
     return ", ".join(fields) if changed else params
 
 
-def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset()):
+def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset(), cn_names=frozenset()):
     """Isolate invalid proxies before building policy groups and the policy-path file."""
     tls_names = _vmess_names(source_nodes)
+    cn_sources = {n["name"]: (n["type"], n["server"].strip("[]").lower(), int(n["port"]))
+                  for n in source_nodes if n.get("name") in cn_names}
+    aliases = {"https": "http", "socks5-tls": "socks5", "tuic-v5": "tuic"}
     inside, sections, kept = False, 0, 0
     output = []
     for original in profile.splitlines(keepends=True):
@@ -147,6 +150,12 @@ def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset())
                 if not m or m[2].lower() not in PROXY_TYPES:
                     raise ValueError("policy")
                 params = _policy(m[2].lower(), m[3], name=m[1], tls_names=tls_names, stats=stats)
+                if m[1].strip() in cn_names:
+                    host, port = _fields(params)[:2]
+                    protocol = m[2].lower()
+                    identity = (aliases.get(protocol, protocol), host.strip("[]").lower(), int(port))
+                    if cn_sources.get(m[1].strip()) != identity:
+                        raise ValueError("changed mainland-tested endpoint")
             except ValueError as exc:
                 stats["字段异常剔除"] += 1
                 if isinstance(exc, SurgeSSMethodError):
@@ -157,6 +166,8 @@ def check_surge(profile, stats, *, source_nodes=(), recovered_names=frozenset())
                 stats["字段修正"] += 1
             if m[1].strip() in recovered_names:
                 stats["补测收录"] += 1
+            if m[1].strip() in cn_names:
+                stats["大陆收录"] += 1
             kept += 1
         output.append(original)
     if sections != 1 or not kept:

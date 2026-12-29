@@ -4,6 +4,8 @@ from __future__ import annotations
 from copy import deepcopy
 import yaml
 
+from .external_rule_sets import smart_rules
+from .node_dns import _replace_root_block
 from .profile_layout import REGIONS, SPECIAL, SPECIAL_AUTO, FALLBACK, _replace_yaml_root_group
 
 SMART_OUTPUTS = (("clash-smart", "clash-smart.yaml"),)
@@ -21,7 +23,7 @@ def _smart(group: dict, name: str, *, hidden: bool) -> dict:
 
 
 def derive_smart_profile(profile: str, variant: str) -> str:
-    """Only replace proxy-groups; fail rather than emit an incomplete profile."""
+    """Derive Smart groups and providers without modifying the standalone Mi profile."""
     if variant not in {name for name, _ in SMART_OUTPUTS}:
         raise ValueError("unknown Smart profile variant")
     source = yaml.safe_load(profile)
@@ -97,7 +99,11 @@ def derive_smart_profile(profile: str, variant: str) -> str:
     if any(index[name]["type"] != "smart" for name in index[FALLBACK]["proxies"]):
         raise ValueError("fallback must reference Smart policies only")
     result = _replace_yaml_root_group(profile, groups)
-    parsed = yaml.safe_load(result)
-    if parsed.get("proxy-groups") != groups or {k:v for k,v in parsed.items() if k != "proxy-groups"} != {k:v for k,v in source.items() if k != "proxy-groups"}:
-        raise ValueError("Smart derivation changed non-policy configuration")
+    providers, rules = smart_rules(set(index) | (nodes & {"国内直连"}))
+    key = "rules" if "rules" in source else "Rule"
+    result = _replace_root_block(result, key, rules)
+    result = _replace_root_block(result, "rule-providers", providers)
+    expected_doc = {**source, "proxy-groups": groups, key: rules, "rule-providers": providers}
+    if yaml.safe_load(result) != expected_doc:
+        raise ValueError("Smart derivation changed unrelated configuration")
     return result

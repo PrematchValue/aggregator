@@ -1,6 +1,9 @@
 """Offline regression checks for the shared Smart profile and publishing."""
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 import yaml
 
@@ -8,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "subscribe"))
 from profile_layout import apply_profile_layout, REGIONS
 from extensions.smart_profiles import derive_smart_profile, SMART_OUTPUTS
+from extensions.external_rule_sets import RAW_BASE, registry, tag_for
 from output_publish import publication_groups
 
 NAMES = [prefix + "001" for _, prefix in REGIONS] + ["🇩🇪 德国 001", "🇩🇪 德国 002"]
@@ -33,7 +37,22 @@ class SmartProfilesTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 result = yaml.safe_load(derive_smart_profile(source, variant))
                 groups = {g["name"]: g for g in result.pop("proxy-groups")}
-                self.assertEqual(result, {k:v for k,v in standard.items() if k != "proxy-groups"})
+                providers, rules = result.pop("rule-providers"), result.pop("rules")
+                self.assertNotIn("rule-providers", standard)
+                self.assertEqual(result, {k:v for k,v in standard.items() if k not in ("proxy-groups", "rules")})
+                self.assertEqual(rules[-2:], ["GEOIP,CN,国内直连", "MATCH,漏网之鱼"])
+                items = registry()[:-2]
+                self.assertEqual(len(providers), len(items))
+                for entry, rule in zip(items, rules[:-2], strict=True):
+                    path, policy = entry["ruleset"], entry["group"]
+                    tag = tag_for(path)
+                    policy = "国内直连" if policy == "DIRECT" else policy
+                    self.assertEqual(rule, f"RULE-SET,{tag},{policy}")
+                    self.assertEqual(providers[tag], {
+                        "type": "http", "behavior": "classical", "format": "text",
+                        "url": RAW_BASE + path, "interval": 86400, "proxy": "GitHub",
+                        "path": f"./ruleset/aggregator/{tag}.list",
+                    })
                 fallback = []
                 for region, _ in REGIONS:
                     inner = region
@@ -72,6 +91,34 @@ class SmartProfilesTests(unittest.TestCase):
                     if has_special:
                         self.assertEqual(groups["故障转移"]["proxies"][-1], "特殊Smart")
                     self.assertNotIn("日本节点", groups)
+
+    def test_bundled_core_parses_all_classical_snapshots_offline(self):
+        from executable import which_bin
+        from extensions.client_nodes import core_binary, write_core_config
+
+        if not sys.platform.startswith("linux") or not (ROOT / "clash" / which_bin()[0]).is_file():
+            self.skipTest("GitHub checkout includes the Linux core")
+        doc = yaml.safe_load(derive_smart_profile(base(NAMES), "clash-smart"))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Exercise the complete rules and all text files. The collection kernel
+            # need not support the client's Smart scheduler or download anything.
+            shutil.copyfile(ROOT / "clash/Country.mmdb", folder / "Country.mmdb")
+            for tag, provider in doc["rule-providers"].items():
+                dest = folder / provider["path"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / "subconverter" / provider["url"].removeprefix(RAW_BASE), dest)
+                doc["rule-providers"][tag] = {"type": "file", "path": provider["path"],
+                                              "format": provider["format"], "behavior": provider["behavior"]}
+            for group in doc["proxy-groups"]:
+                if group["type"] == "smart":
+                    group["type"] = "url-test"
+            doc.pop("dns")
+            path = folder / "offline.yaml"
+            write_core_config(path, doc)
+            result = subprocess.run([str(core_binary(folder)), "-t", "-d", tmp, "-f", str(path)],
+                                    cwd=tmp, capture_output=True, timeout=25)
+            self.assertEqual(result.returncode, 0, result.stdout[-1000:])
 
     def test_collision_and_invalid_fallback_rejected(self):
         for variant, _ in SMART_OUTPUTS:

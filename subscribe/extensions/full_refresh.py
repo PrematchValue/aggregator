@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import utils
 from config.models import NodeInput, ProcessConfig, SiteConfig, StorageItem
 from crawl.helpers import naming_task
 from discovery import collect_airport, parse_records
+from extensions import mainland
 from extensions.client_nodes import core_filter, normalize_nodes
 from extensions.connection_check import recover_failed
 from extensions.geo_labels import label_verified_nodes
@@ -69,11 +71,13 @@ def discover(threads: int, display: bool) -> list[SiteConfig]:
 
 class FullRefresh:
     def __init__(self, pc: ProcessConfig, threads: int, display: bool):
+        self.started = time.monotonic()
         self.group = pc.groups[GROUP]
         item = pc.storage.items[self.group.targets["clash"]]
         self.username, self.gist_id, self.token = item.username, item.gist_id, pc.storage.token
         self.threads = threads
         os.environ["AGGREGATOR_CAPTURE_NODE_DNS"] = "1"
+        os.environ["AGGREGATOR_CN_RELAYS"] = "1"
         files = gist_files(self.gist_id, self.token)
         self.previous = nodes_from_files(files)
         self.retire_legacy = "flclash-smart.yaml" in files
@@ -88,11 +92,14 @@ class FullRefresh:
         pc.sites.extend(discover(threads, display))
 
     def prepare(self, proxies, tasks, datasets):
+        # Only the extra remarks previously excluded by SubConverter are relay-only.
+        extra = [n for n in proxies if isinstance(n, dict) and n.get("_relay_only")]
+        proxies = [n for n in proxies if isinstance(n, dict) and not n.get("_relay_only")]
         log_stage("采集后", proxies, logger.info)
         counts = Counter()
         productive = set()
         for task in tasks:
-            result = datasets.get(task.taskid, [])
+            result = [n for n in datasets.get(task.taskid, []) if isinstance(n, dict) and not n.get("_relay_only")]
             urls = set(task.nodes.subscribe_list())
             if task.nodes.uris or task.nodes.proxies:
                 category = "公开单节点"
@@ -123,6 +130,15 @@ class FullRefresh:
             node["liveness"] = True
         if merged:
             merged = core_filter(merged, counts, candidates=True)
+        # Upstream changes names and removes duplicates in place. Capture before the Google test.
+        self.relay_pool = [dict(n) for n in merged]
+        if extra:
+            try:
+                candidates, _ = merge_candidates(normalize_nodes(extra, Counter()), [])
+                isolated = [{k: v for k, v in n.items() if k not in ("sub", "_relay_only")} for n in candidates]
+                self.relay_pool[:0] = core_filter(isolated, Counter(), candidates=True)
+            except Exception as exc:
+                logger.warning("额外回国候选未通过检查（%s），继续原采集", type(exc).__name__)
         mask_credentials(merged)
         log_stage("历史合并与去重后", merged, logger.info)
         logger.info("节点复检：新获取=%d，历史候选=%d，额外找回=%d，合计=%d",
@@ -152,15 +168,25 @@ class FullRefresh:
             "合并通过": len(combined),
         })
         log_stage("连通性检测后", combined, logger.info)
-        if not combined:
-            raise RuntimeError("没有节点通过连通性检测，保留上次订阅和快照")
         nodes, geo = label_verified_nodes(combined, num_threads=self.threads)
         # GEO renames nodes. Match connection parameters, never just host, port or source label.
         recovered_ids = {node_identity(n) for n in recovered}
         additions = [n for n in nodes if node_identity(n) in recovered_ids]
         recovered_names = {n["name"] for n in additions}
+        # A local error or an incomplete CF batch is not a confirmed second failure.
+        direct_ids = {node_identity(n) for n in combined}
+        remaining = [n for n in failed[:checked] if node_identity(n) not in direct_ids]
+        # The Actions job has 330 minutes. Keep a margin for the existing conversion,
+        # 20-minute client recheck and independent uploads even on slow collection runs.
+        if time.monotonic() - self.started > 270 * 60:
+            extra, routes, stats = [], {}, {"剩余时间不足，跳过额外复测": 1}
+        else:
+            extra, routes, stats = mainland.recover(self.relay_pool, remaining, nodes)
+        self.report("大陆出口补测（独立出口，成功后只收录末端节点）", stats)
+        nodes.extend(extra)
         self.report("连通与出口检测", {
-            "连通通过": len(combined), "未知地区剔除": geo["unknown"], "最终可用": len(nodes),
+            "GitHub 连通通过": len(combined), "未知地区剔除": geo["unknown"], "最终可用": len(nodes),
+            "大陆出口另增": len(extra),
             "其中补测且出口确认": len(additions),
             "其中补测 SS": sum(n["type"] == "ss" for n in additions),
             "其中补测 VMess": sum(n["type"] == "vmess" for n in additions),
@@ -170,4 +196,5 @@ class FullRefresh:
         self.shared["verified-nodes.json"] = {"content": snapshot_content(nodes)}
         publish_profiles(nodes, self.group.targets, converter, self.username, self.gist_id, self.token,
                          shared=self.shared, retire_legacy=self.retire_legacy,
-                         require_primary=True, recheck_rendered=True, recovered_names=recovered_names)
+                         require_primary=True, recheck_rendered=True, recovered_names=recovered_names,
+                         cn_routes=routes)

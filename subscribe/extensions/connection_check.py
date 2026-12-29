@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -48,7 +49,9 @@ def _https_204(port, url, timeout, context):
         conn.close()
 
 
-def _test_batch(nodes, folder, binary, context, *, recovery=False, recovered_names=frozenset()):
+@contextmanager
+def listeners(nodes, folder, binary, *, hops=()):
+    """Isolated loopback listeners. Auxiliary hops have no public listener."""
     from location import PortReservation, _wait_listener
 
     reservation = PortReservation()
@@ -58,7 +61,7 @@ def _test_batch(nodes, folder, binary, context, *, recovery=False, recovered_nam
         listeners = [{"name": f"check-{i}", "type": "http", "port": port,
                       "listen": "127.0.0.1", "proxy": node["name"], "users": []}
                      for i, (port, node) in enumerate(zip(ports, nodes, strict=True))]
-        write_core_config(path, {"proxies": nodes, "listeners": listeners, "log-level": "silent",
+        write_core_config(path, {"proxies": [*hops, *nodes], "listeners": listeners, "log-level": "silent",
                                  "allow-lan": False, "rules": ["MATCH,REJECT"]})
     finally:
         reservation.close()
@@ -68,6 +71,18 @@ def _test_batch(nodes, folder, binary, context, *, recovery=False, recovered_nam
     try:
         for port in ports:
             _wait_listener(port, proc, timeout=10)
+        yield ports, proc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _test_batch(nodes, folder, binary, context, *, recovery=False, recovered_names=frozenset()):
+    with listeners(nodes, folder, binary) as (ports, proc):
         results = [FAILED] * len(nodes)
         # One independent attempt before GEO. After conversion keep both tests,
         # using the proven alternate target for recovered nodes on the second try.
@@ -87,13 +102,6 @@ def _test_batch(nodes, folder, binary, context, *, recovery=False, recovered_nam
             if proc.poll() is not None:
                 raise RuntimeError("Mihomo 复测进程提前退出")
         return results
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
 
 
 def _batches(nodes, deadline, *, recovery=False, recovered_names=frozenset()):
@@ -141,7 +149,7 @@ def _endpoint(node):
 
 def _report(rows):
     columns = ("转换后", FIRST, RETRY, FAILED, UNMATCHED, RESTORED, OMITTED)
-    lines = ["### Clash 与 Smart 发布前复测（GitHub 网络）", "",
+    lines = ["### Clash 与 Smart 发布前复测（沿用各节点通过的路径）", "",
              "|协议|" + "|".join(columns) + "|", "|---|" + "---:|" * len(columns)]
     for key, counts in sorted(rows.items()):
         lines.append("|" + key + "|" + "|".join(str(counts[c]) for c in columns) + "|")
@@ -152,21 +160,48 @@ def _report(rows):
             summary.write("\n" + "\n".join(lines) + "\n")
 
 
-def recheck(rendered, verified, stats, *, recovered_names=frozenset()):
+def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes=None):
     """Restore a unique, previously verified source only if it works now."""
+    from extensions import mainland
+
+    cn_routes = cn_routes or {}
     sources = defaultdict(list)
     endpoints = set()
     for node in verified:
         endpoint = _endpoint(node)
-        endpoints.add(endpoint)
+        if node["name"] not in cn_routes:
+            endpoints.add(endpoint)
         sources[(node["name"], node["type"], endpoint)].append(node)
     # Never send a probe to a new destination introduced during conversion.
     deadline = time.monotonic() + _LIMIT
-    eligible = [i for i, node in enumerate(rendered) if _endpoint(node) in endpoints]
-    results = [UNMATCHED] * len(rendered)
-    checked = _probe([rendered[i] for i in eligible], deadline, recovered_names=recovered_names)
-    for i, result in zip(eligible, checked, strict=True):
-        results[i] = result
+    cn_budget = mainland.FINAL_SECONDS
+
+    def probe(batch):
+        nonlocal deadline, cn_budget
+        direct, routed = [], []
+        results = [UNMATCHED] * len(batch)
+        for i, node in enumerate(batch):
+            endpoint = _endpoint(node)
+            if node["name"] in cn_routes:
+                if len(sources.get((node["name"], node["type"], endpoint), ())) == 1:
+                    routed.append(i)
+            elif endpoint in endpoints:
+                direct.append(i)
+        if direct:
+            checked = _probe([batch[i] for i in direct], deadline, recovered_names=recovered_names)
+            for i, result in zip(direct, checked, strict=True):
+                results[i] = result
+        if routed:
+            start = time.monotonic()
+            checked = mainland.recheck([batch[i] for i in routed], cn_routes, start + cn_budget)
+            spent = time.monotonic() - start
+            cn_budget -= spent
+            deadline += spent
+            for i, result in zip(routed, checked, strict=True):
+                results[i] = result
+        return results
+
+    results = probe(rendered)
     candidates, rows = {}, defaultdict(Counter)
 
     def row(node):
@@ -181,7 +216,7 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset()):
             matches = sources[(node["name"], node["type"], _endpoint(node))]
             if len(matches) == 1 and matches[0] != node:
                 candidates[i] = matches[0]
-    retest = _probe(list(candidates.values()), deadline, recovered_names=recovered_names) if candidates else []
+    retest = probe(list(candidates.values())) if candidates else []
     restored = {idx: candidates[idx] for idx, result in zip(candidates, retest, strict=True)
                 if result in (FIRST, RETRY)}
     kept = []
@@ -196,6 +231,7 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset()):
     for counts in rows.values():
         stats.update(counts)
     stats["补测收录"] = sum(n["name"] in recovered_names for n in kept)
+    stats["大陆收录"] = sum(n["name"] in cn_routes for n in kept)
     _report(rows)
     if not kept:
         raise RuntimeError("转换后复测没有可用节点，保留原 Clash 与 Smart 订阅")
