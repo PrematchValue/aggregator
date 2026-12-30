@@ -16,26 +16,12 @@ import utils
 from config.models import StorageItem
 from extensions.client_nodes import check_clash
 from extensions.geo_labels import continuous_names
-from extensions.profile_layout import region_of
 from extensions.surge_provider import check_surge
 from extensions.node_dns import log_stage
 from logger import logger
 
 PATH = str(Path(__file__).resolve().parents[2])
 DATA_BASE = os.path.join(PATH, "data")
-
-
-MINIMUMS = {"总数": 100, "香港节点": 5, "台湾节点": 2, "日本节点": 5, "狮城节点": 5, "美国节点": 10}
-
-
-class SupplementNeeded(Exception):
-    """Client-specific filtering left too few nodes. Nothing has been uploaded yet."""
-
-
-def shortages(names):
-    counts = Counter(map(region_of, names))
-    counts["总数"] = sum(counts.values())
-    return {key: max(0, minimum - counts[key]) for key, minimum in MINIMUMS.items()}
 
 
 def _final_labels(profile, target, sources):
@@ -77,12 +63,11 @@ def _final_labels(profile, target, sources):
 def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access_token, *,
                      shared=None, geo_rename=True, list_only_profile=False,
                      ignore_default_filters=False, require_primary=False,
-                     recheck_rendered=False, recovered_names=frozenset(), cn_routes=None, arrivals=None,
-                     check_capacity=False):
+                     recheck_rendered=False, recovered_names=frozenset(), arrivals=None):
     """Keep one conversion path for the full workflow and upstream CLI."""
     from extensions.node_dns import clean_nodes, mappings
     if any(n.get("_relay_only") or n.get("dialer-proxy") for n in nodes):
-        raise ValueError("检测到临时复测链路，保留原订阅")
+        raise ValueError("检测到禁止发布的链式代理或专用节点，保留原订阅")
     log_stage("出口地区确认后", nodes, logger.info)
     logger.info(f"节点专用 DNS：保留 {len(mappings(nodes))} 个节点服务器域名映射")
     data = {"proxies": clean_nodes(nodes)}
@@ -142,13 +127,10 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                 stats = Counter()
                 if target_name == "surge":
                     profile = check_surge(profile, stats, source_nodes=source_nodes, recovered_names=recovered_names,
-                                          cn_names=set(cn_routes or ()),
-                                          arrivals=arrivals,
-                                          dedicated_names={name for name, route in (cn_routes or {}).items()
-                                                           if route.relay.node.get("_relay_only")})
+                                          arrivals=arrivals)
                 else:
                     profile = check_clash(profile, stats, verified=source_nodes if recheck_rendered else None,
-                                          recovered_names=recovered_names, cn_routes=cn_routes, arrivals=arrivals)
+                                          recovered_names=recovered_names, arrivals=arrivals)
                 audit = (f"{target_name} 节点格式检查：字段修正={stats['字段修正']}，"
                          f"字段异常剔除={stats['字段异常剔除']}，内核解析剔除={stats['内核解析剔除']}，"
                          f"保留={stats['保留']}")
@@ -158,8 +140,7 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
                     audit += (f"，首测通过={stats['首测通过']}，复测通过={stats['复测通过']}，"
                               f"原参数恢复={stats['原参数恢复']}，本轮未收录={stats['本轮未收录']}")
                 if recheck_rendered:
-                    audit += (f"，其中补测收录={stats['补测收录']}，大陆首测收录={stats['大陆收录']}，"
-                              f"其中专用源收录={stats['专用源收录']}")
+                    audit += f"，其中补测收录={stats['补测收录']}"
                     audit += f"，FreeNodes 新增收录={stats['FreeNodes']}，AutoMerge 新增收录={stats['AutoMerge']}"
                 logger.info(audit)
                 if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -265,13 +246,6 @@ def publish_profiles(nodes, formats, subconverter_bin, username, gist_id, access
             failed_targets['surge'] = 'Surge 外部节点列表生成失败'
             logger.warning('Surge 外部代理节点列表生成失败；本轮跳过 Surge 两份文件')
 
-    if check_capacity:
-        for client, file in (("clash", "clash.yaml"), ("surge", "surge.conf")):
-            kept = clients.get(client, []) if file in records else []
-            missing = shortages(n["name"] for n in kept)
-            if any(missing.values()):
-                Path(supplier).unlink(missing_ok=True)
-                raise SupplementNeeded(f"{client} 还缺 {missing}")
     if len(records) > 0:
         os.remove(supplier)
     else:

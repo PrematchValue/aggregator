@@ -2,7 +2,6 @@
   "community": {
     "FreeNodes": 512,
     "AutoMerge": 320,
-    "mainland_refill": 48,
     "china_probe": true
   },
   "sites": [

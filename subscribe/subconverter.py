@@ -9,8 +9,6 @@ import os
 import re
 import tempfile
 import time
-import tomllib
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
@@ -202,19 +200,6 @@ def _remove_section_unlocked(filepath: str, name: str) -> bool:
     return True
 
 
-@lru_cache(maxsize=1)
-def relay_filter():
-    """Relax only the return-to-China token for the full discovery import."""
-    try:
-        with open(os.path.join(PATH, "subconverter", "pref.toml"), "rb") as f:
-            pattern, = tomllib.load(f)["common"]["exclude_remarks"]
-        if "|回国|" in pattern and not any(c in pattern for c in "\r\n"):
-            return pattern.replace("|回国|", "|")
-    except (OSError, TypeError, KeyError, ValueError):
-        pass
-    return ""
-
-
 def get_filename(target: str) -> str:
     target = utils.trim(target).lower()
 
@@ -243,7 +228,6 @@ def generate_conf(
     emoji: bool | None = True,
     list_only: bool = True,
     ignore_exclude: bool = True,
-    *, discovery_exclude: str = "",
 ) -> None:
     if not filepath or not name or not source or not dest or not target:
         logger.error("invalidate arguments, so cannot execute subconverter")
@@ -291,8 +275,6 @@ def generate_conf(
 
         if ignore_exclude:
             lines.append("exclude=[到过]期|Expire|Traffic|剩余流量|时间|官网|产品|联系")
-        elif discovery_exclude and goal == "clash" and list_only:
-            lines.append("exclude=" + discovery_exclude)
 
         lines.append("\n")
         content = "\n".join(lines)

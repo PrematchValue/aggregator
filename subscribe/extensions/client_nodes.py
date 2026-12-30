@@ -165,7 +165,6 @@ def candidate_probes(nodes):
     """Isolate pre-GEO tests from user labels, reserved names and DNS output metadata."""
     probes = clean_nodes(nodes)
     for i, node in enumerate(probes):
-        node.pop("_relay_only", None)
         node["name"] = f"probe-{i}"
     return probes
 
@@ -203,7 +202,7 @@ class _ConvertedLoader(yaml.SafeLoader):
 
 
 def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=frozenset(),
-                cn_routes=None, arrivals=None) -> str:
+                arrivals=None) -> str:
     """Prune before policy generation. Smart inherits this exact same checked proxy block."""
     doc = yaml.load(profile, Loader=_ConvertedLoader)
     if not isinstance(doc, dict) or ("proxies" in doc) == ("Proxy" in doc):
@@ -218,8 +217,8 @@ def check_clash(profile: str, stats: Counter, *, verified=None, recovered_names=
     kept = core_filter(nodes, stats)
     if verified is not None:
         from extensions.connection_check import recheck
-        kept = recheck(kept, verified, stats, recovered_names=recovered_names, cn_routes=cn_routes)
-        if stats["原参数恢复"] or stats["大陆原参数还原"]:
+        kept = recheck(kept, verified, stats, recovered_names=recovered_names)
+        if stats["原参数恢复"]:
             kept = core_filter(kept, stats)
     stats["保留"] = len(kept)
     if arrivals:

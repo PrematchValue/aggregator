@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -10,7 +11,6 @@ from dataclasses import dataclass, field
 import yaml
 
 from extensions import client_nodes
-from extensions.mainland_sources import download_public
 from extensions.node_dns import host_name, public_ip
 from extensions.verified_nodes import node_identity
 from outbound import endpoint_key, proxy_exists, verify
@@ -98,6 +98,24 @@ def _parse(body):
         if verify(node):
             valid.append(node)
     return len(rows), client_nodes.normalize_nodes(valid, Counter())
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def download_public(path, limit):
+    """Respect the runner's HTTPS proxy without forwarding tokens or following redirects."""
+    request = urllib.request.Request("https://raw.githubusercontent.com/" + path,
+                                     headers={"User-Agent": "Aggregator/Refresh"})
+    with urllib.request.build_opener(_NoRedirect()).open(request, timeout=12) as response:
+        if response.status != 200:
+            raise ValueError("feed unavailable")
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("feed too large")
+        return data.decode("utf-8-sig")
 
 
 def _read(path):

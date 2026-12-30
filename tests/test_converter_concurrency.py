@@ -57,7 +57,6 @@ for i in range(5):
             "generate.ini", "*.log"))
         self.enterContext(patch.object(airport, "PATH", str(folder)))
         self.enterContext(patch.object(subconverter, "PATH", str(folder)))
-        self.enterContext(patch.dict(os.environ, {"AGGREGATOR_CN_RELAYS": "1"}))
 
         def convert(i):
             item = dict(name=f"fixture-{i}", type="trojan", server=f"server-{i}.example",

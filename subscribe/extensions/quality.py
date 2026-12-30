@@ -25,13 +25,12 @@ def _record(state, key):
     return record if isinstance(record, dict) else {}
 
 
-def rank(nodes, previous, live, failed, fresh, community, state, delays, mainland, *, cn_times=None):
-    """Keep every accepted node. Group by country, mainland pass first, then quality."""
+def rank(nodes, previous, live, failed, fresh, community, state, delays):
+    """Keep every accepted node. Order by country and recent quality."""
     old = _record(state, "nodes")
     previous_by_id = {node_identity(n): n for n in previous}
     accepted = {node_identity(n) for n in nodes}
-    primary = {node_identity(n) for n in live} | mainland
-    cn_times = cn_times or {}
+    primary = {node_identity(n) for n in live}
     measured = primary | {node_identity(n) for n in failed} | accepted
 
     def source(key):
@@ -64,11 +63,7 @@ def rank(nodes, previous, live, failed, fresh, community, state, delays, mainlan
         samples = _numbers(prior.get("ms"), 1, 60000)
         if key in delays and key in accepted:
             samples.append(delays[key])
-        cn_samples = _numbers(prior.get("cn_ms"), 1, 60000)
-        if key in mainland and 1 <= cn_times.get(key, 0) <= 60000:
-            cn_samples.append(cn_times[key])
-        data = {"source": source(key), "history": history[-WINDOW:], "ms": samples[-WINDOW:],
-                "cn_ms": cn_samples[-WINDOW:], "mainland": key in mainland}
+        data = {"source": source(key), "history": history[-WINDOW:], "ms": samples[-WINDOW:]}
         if key not in accepted:
             # Migrate old counters that charged skipped tests. Only trailing real failures count.
             missed = prior.get("missed", 0)
@@ -89,27 +84,25 @@ def rank(nodes, previous, live, failed, fresh, community, state, delays, mainlan
     for node in nodes:
         key = node_identity(node)
         data = records[key]
-        # The relay path includes two connections and exit verification, unlike GitHub RTT.
-        samples = data["cn_ms"] if key in mainland else data["ms"]
+        samples = data["ms"]
         latency = 20 / (1 + mean(samples) / 500) if samples else 10
         variation = [abs(a - b) for a, b in zip(samples, samples[1:])]
         stable = 10 / (1 + mean(variation) / 250) if variation else 5
         success = 40 * mean(data["history"]) + 10 * (key in primary)
         origin = 0.08 * mean(rates[data["source"]] or [50])
         signal = community.signal(node)
-        cn = 4 * (signal is True) + 8 * (key in mainland)
-        data["score"] = round(success + latency + stable + origin + cn, 2)
+        # Normalize the existing direct-test weights, without changing their relative priority.
+        points = success + latency + stable + origin + 4 * (signal is True)
+        data["score"] = round(100 * points / 92, 2)
         stats["国内 TCP 命中通过"] += signal is True
         stats["国内 TCP 未通仍收录"] += signal is False
-        stats["大陆出口实测通过"] += key in mainland
         stats["GitHub 首测延迟样本"] += key in delays
-        stats["大陆链路耗时样本"] += key in cn_times
         stats["跨轮延迟可比较"] += bool(variation)
         stats["历史重试恢复"] += bool(_record(old, key).get("missed"))
 
     def order(node):
         key = node_identity(node)
-        return country_order(node["name"]), key not in mainland, -records[key]["score"], key
+        return country_order(node["name"]), -records[key]["score"], key
 
     ordered = sorted(nodes, key=order)
     stats["留待下轮复测"] = len(retry)

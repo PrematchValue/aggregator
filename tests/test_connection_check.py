@@ -17,7 +17,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "subscribe"))
-from extensions import client_nodes, connection_check as live, mainland
+from extensions import client_nodes, connection_check as live
 from extensions.profile_layout import FALLBACK, TEST_URL, apply_profile_layout
 from extensions.smart_profiles import derive_smart_profile
 from extensions.surge_provider import check_surge, proxy_lines_only
@@ -106,7 +106,8 @@ class RecheckTests(unittest.TestCase):
             self.assertNotIn(bad["name"], output)
             self.assertNotIn(missing["name"], output)
         report = self.summary.read_text()
-        self.assertIn("|vmess|2|0|1|0|1|0|1|0|", report)
+        self.assertIn("|协议|转换后|首测通过|复测通过|两次未通过|地址不匹配|原参数恢复|本轮未收录|", report)
+        self.assertIn("|vmess|2|1|0|1|0|1|0|", report)
         for private in ("fixture", "example", "日本", "uuid"):
             self.assertNotIn(private, report)
 
@@ -279,32 +280,6 @@ class RecheckTests(unittest.TestCase):
             with patch.object(live, "RECOVERY_URL", url), \
                  patch.object(live.ssl, "create_default_context", return_value=client_context):
                 self.assertEqual(live.recover_failed(samples), (samples[:1], 2))
-
-            # The outer CONNECT terminates locally, then our fake *inner* proxy receives
-            # the destination CONNECT. The target port itself never serves a successful 204.
-            seen = []
-
-            class Outer(BaseHTTPRequestHandler):
-                def do_CONNECT(self):
-                    seen.append(self.path)
-                    self.send_response_only(200, "Connection Established")
-                    self.end_headers()
-                    self.close_connection = True
-                    Proxy(self.connection, self.client_address, self.server)
-
-            outer = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Outer))
-            outer.test_status = 204
-            threading.Thread(target=outer.serve_forever, args=(0.05,), daemon=True).start()
-            self.addCleanup(outer.shutdown)
-            hop = mainland.Relay(dict(samples[0], port=outer.server_port),
-                                 mainland.Exit("1.2.3.4", "CN"), 1)
-            final = mainland.Exit("1.1.1.1", "JP")
-            with patch.object(live, "TEST_URL", url), patch.object(mainland, "_lookup", return_value=final), \
-                 patch.object(live.ssl, "create_default_context", return_value=client_context):
-                results = mainland._batch([(samples[1], hop)], float("inf"))
-            self.assertEqual(seen, [f"127.0.0.1:{samples[1]['port']}"])
-            self.assertEqual(results[0][0], final)
-            self.assertNotIn("dialer-proxy", samples[1])
 
 
 class ClientRegionTests(unittest.TestCase):

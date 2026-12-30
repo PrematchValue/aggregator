@@ -50,8 +50,8 @@ def _https_204(port, url, timeout, context):
 
 
 @contextmanager
-def listeners(nodes, folder, binary, *, hops=()):
-    """Isolated loopback listeners. Auxiliary hops have no public listener."""
+def listeners(nodes, folder, binary):
+    """One isolated loopback listener per candidate."""
     from location import PortReservation, _wait_listener
 
     reservation = PortReservation()
@@ -61,7 +61,7 @@ def listeners(nodes, folder, binary, *, hops=()):
         listeners = [{"name": f"check-{i}", "type": "http", "port": port,
                       "listen": "127.0.0.1", "proxy": node["name"], "users": []}
                      for i, (port, node) in enumerate(zip(ports, nodes, strict=True))]
-        write_core_config(path, {"proxies": [*hops, *nodes], "listeners": listeners, "log-level": "silent",
+        write_core_config(path, {"proxies": nodes, "listeners": listeners, "log-level": "silent",
                                  "allow-lan": False, "rules": ["MATCH,REJECT"]})
     finally:
         reservation.close()
@@ -148,8 +148,8 @@ def _endpoint(node):
 
 
 def _report(rows):
-    columns = ("转换后", "大陆已验证", FIRST, RETRY, FAILED, UNMATCHED, RESTORED, OMITTED)
-    lines = ["### Clash 与 Smart 发布前校验（大陆保留实测参数，直测节点复测）", "",
+    columns = ("转换后", FIRST, RETRY, FAILED, UNMATCHED, RESTORED, OMITTED)
+    lines = ["### Clash 与 Smart 发布前校验（转换后逐个复测）", "",
              "|协议|" + "|".join(columns) + "|", "|---|" + "---:|" * len(columns)]
     for key, counts in sorted(rows.items()):
         lines.append("|" + key + "|" + "|".join(str(counts[c]) for c in columns) + "|")
@@ -160,38 +160,23 @@ def _report(rows):
             summary.write("\n" + "\n".join(lines) + "\n")
 
 
-def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes=None):
-    """Preserve exact mainland passes. Recheck direct candidates after conversion."""
-    cn_routes = cn_routes or {}
+def recheck(rendered, verified, stats, *, recovered_names=frozenset()):
+    """Recheck all converted candidates against previously verified destinations."""
     sources = defaultdict(list)
     endpoints = set()
     for node in verified:
         endpoint = _endpoint(node)
-        if node["name"] not in cn_routes:
-            endpoints.add(endpoint)
+        endpoints.add(endpoint)
         sources[(node["name"], node["type"], endpoint)].append(node)
-    # Never send a probe to a new destination introduced during conversion.
     deadline = time.monotonic() + _LIMIT
-    routed_sources = {}
 
     def probe(batch):
-        direct = []
+        # Never send a probe to a destination introduced by the converter.
+        indices = [i for i, node in enumerate(batch) if _endpoint(node) in endpoints]
         results = [UNMATCHED] * len(batch)
-        for i, node in enumerate(batch):
-            endpoint = _endpoint(node)
-            name = node["name"]
-            if name in cn_routes:
-                matches = sources.get((name, node["type"], endpoint), ())
-                if len(matches) == 1:
-                    # Use exactly the settings that passed the relay test in this run.
-                    # A second probe through a now-stale hop would veto a proven success.
-                    routed_sources[name] = matches[0]
-                    results[i] = "大陆已验证"
-            elif endpoint in endpoints:
-                direct.append(i)
-        if direct:
-            checked = _probe([batch[i] for i in direct], deadline, recovered_names=recovered_names)
-            for i, result in zip(direct, checked, strict=True):
+        if indices:
+            checked = _probe([batch[i] for i in indices], deadline, recovered_names=recovered_names)
+            for i, result in zip(indices, checked, strict=True):
                 results[i] = result
         return results
 
@@ -215,11 +200,7 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes
                 if result in (FIRST, RETRY)}
     kept = []
     for i, node in enumerate(rendered):
-        if results[i] == "大陆已验证":
-            source = routed_sources[node["name"]]
-            kept.append(source)
-            stats["大陆原参数还原"] += int(source != node)
-        elif results[i] in (FIRST, RETRY):
+        if results[i] in (FIRST, RETRY):
             kept.append(node)
         elif i in restored:
             kept.append(restored[i])
@@ -229,9 +210,6 @@ def recheck(rendered, verified, stats, *, recovered_names=frozenset(), cn_routes
     for counts in rows.values():
         stats.update(counts)
     stats["补测收录"] = sum(n["name"] in recovered_names for n in kept)
-    stats["大陆收录"] = sum(n["name"] in cn_routes for n in kept)
-    stats["专用源收录"] = sum(bool(cn_routes[n["name"]].relay.node.get("_relay_only"))
-                            for n in kept if n["name"] in cn_routes)
     _report(rows)
     if not kept:
         raise RuntimeError("转换后复测没有可用节点，保留原 Clash 与 Smart 订阅")

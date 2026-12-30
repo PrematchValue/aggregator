@@ -13,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "subscribe"))
 import clash
-from extensions import community as feeds, mainland, quality
+from extensions import community as feeds, quality
 from extensions.verified_nodes import node_identity as ident, nodes_from_files, snapshot_content
 
 
@@ -81,15 +81,23 @@ class CommunityTests(unittest.TestCase):
         self.assertIsNone(data.signal(node(network="quic")))
         self.assertIsNone(data.signal(node("b.example")))
 
-    def test_all_sources_including_previous_nodes_enter_mainland_testing(self):
-        targets = [node(f"target{i}.example") for i in range(38)]
-        hop = mainland.Relay(node("relay.example"), mainland.Exit("8.8.8.8", "CN", "移动"), 1)
-        result = mainland.Exit("1.1.1.1", "JP")
-        with patch.object(mainland, "discover", return_value=[hop]), \
-             patch.object(mainland, "_batch", side_effect=lambda entries, _: [(result, 1)] * len(entries)):
-            selection = mainland.screen([], targets, float("inf"))
-        self.assertEqual(set(selection.routes), set(map(ident, targets)))
-        self.assertEqual(selection.stats["实际首测节点"], len(targets))
+    def test_public_download_limits_and_rejects_redirects(self):
+        with patch.object(feeds.urllib.request, "build_opener") as factory:
+            conn = factory.return_value
+            response = conn.open.return_value.__enter__.return_value
+            response.status = 302
+            with self.assertRaises(ValueError):
+                feeds.download_public(feeds.CACHE, 32)
+            response.read.assert_not_called()
+            self.assertIsNone(factory.call_args.args[0].redirect_request())
+            self.assertEqual(conn.open.call_args.args[0].host, "raw.githubusercontent.com")
+            response.status = 200
+            response.read.return_value = b"x" * 33
+            with self.assertRaises(ValueError):
+                feeds.download_public(feeds.CACHE, 32)
+            response.read.assert_called_once_with(33)
+            response.read.return_value = b"{}"
+            self.assertEqual(feeds.download_public(feeds.CACHE, 32), "{}")
 
 
 class QualityTests(unittest.TestCase):
@@ -97,7 +105,7 @@ class QualityTests(unittest.TestCase):
         a, b, c = node(), node("b.example", 2), dict(node("c.example"), name="🇭🇰 香港 001")
         nodes = [a, c, b]
         data = feeds.Community(probes={("a.example", 443): False, ("b.example", 443): True})
-        ranked, state, retry, stats = quality.rank(nodes, [], nodes, [], set(), data, {}, {}, set())
+        ranked, state, retry, stats = quality.rank(nodes, [], nodes, [], set(), data, {}, {})
         self.assertEqual(ranked, [c, b, a])
         self.assertEqual(state["nodes"][ident(a)]["score"], state["nodes"][ident(c)]["score"])
         self.assertEqual((retry, stats["国内 TCP 未通仍收录"]), ([], 1))
@@ -109,7 +117,7 @@ class QualityTests(unittest.TestCase):
         sample = [("🇬🇧 英国", 2), ("🇰🇷 韩国", 1), ("🇺🇸 美国", 4), ("🇬🇧 英国", 1), ("🇯🇵 日本", 9)]
         sources = [dict(node(f"edge{i}.example"), name=f"{region} {number:03d}")
                    for i, (region, number) in enumerate(sample)]
-        ordered, *_ = quality.rank(sources, [], sources, [], set(), feeds.Community(), {}, {}, {ident(sources[3])})
+        ordered, *_ = quality.rank(sources, [], sources, [], set(), feeds.Community(), {}, {ident(sources[3]): 25})
         self.assertEqual([n["name"] for n in ordered],
                          ["🇯🇵 日本 009", "🇺🇸 美国 004", "🇰🇷 韩国 001", "🇬🇧 英国 001", "🇬🇧 英国 002"])
         profile = yaml.safe_dump({"proxies": [sources[0], sources[2], sources[4]]})
@@ -123,20 +131,23 @@ class QualityTests(unittest.TestCase):
         state = {"nodes": {ident(b): {"history": [1], "missed": 1}}}
         for measured, expected in ((False, 0), (True, 1), (False, 1), (True, 2), (False, 2)):
             _, state, pending, _ = quality.rank([a], [a,b], [a], [b] if measured else [], set(),
-                                                feeds.Community(), state, {}, set())
+                                                feeds.Community(), state, {})
             self.assertEqual(pending, [b])
             self.assertEqual(state["nodes"][ident(b)]["missed"], expected)
         self.assertEqual(state["nodes"][ident(b)]["history"], [1, 0, 0])
 
-    def test_mainland_first_even_if_direct_score_is_higher_and_latencies_never_mix(self):
+    def test_legacy_hop_metrics_cannot_bypass_direct_quality_or_survive_migration(self):
         a, b = node(), node("b.example", 2)
-        state = {"nodes": {ident(b): {"history": [1, 0, 0], "ms": [12]}}}
-        ranked, state, _, _ = quality.rank([a, b], [], [a], [], set(), feeds.Community(),
-                                            state, {ident(a): 100}, {ident(b)}, cn_times={ident(b): 2500})
-        self.assertEqual(ranked, [b, a])
-        self.assertLess(state["nodes"][ident(b)]["score"], state["nodes"][ident(a)]["score"])
-        self.assertEqual(state["nodes"][ident(b)]["ms"], [12])
-        self.assertEqual(state["nodes"][ident(b)]["cn_ms"], [2500])
+        state = {"nodes": {ident(b): {"history": [1, 0, 0], "ms": [12], "mainland": True, "cn_ms": [1]}}}
+        ranked, state, _, _ = quality.rank([a, b], [], [a, b], [], set(), feeds.Community(),
+                                          state, {ident(a): 100, ident(b): 1500})
+        self.assertEqual(ranked, [a, b])
+        old = state["nodes"][ident(b)]
+        self.assertLess(old["score"], state["nodes"][ident(a)]["score"])
+        self.assertEqual(old["ms"], [12, 1500])
+        self.assertEqual(old["history"], [1, 0, 0, 1])
+        self.assertNotIn("cn_ms", old)
+        self.assertNotIn("mainland", old)
 
     def test_delay_only_from_the_first_url_and_only_when_both_passed(self):
         a, b = node(), node("b.example")
@@ -154,7 +165,7 @@ class QualityTests(unittest.TestCase):
         state = {}
         for i in range(9):
             ms = {ident(a): 600 if i % 2 else 1200, ident(b): 120}
-            ranked, state, retry, stats = quality.rank([a, b], [a, b], [a, b], [], set(), data, state, ms, set())
+            ranked, state, retry, stats = quality.rank([a, b], [a, b], [a, b], [], set(), data, state, ms)
             data = feeds.Community()
         self.assertEqual(ranked, [b, a])
         self.assertEqual(len(state["nodes"][ident(b)]["ms"]), 6)
@@ -165,7 +176,7 @@ class QualityTests(unittest.TestCase):
         a, b = node(), node("old.example")
         state, data = {}, feeds.Community()
         for i in range(3):
-            ranked, state, retry, _ = quality.rank([a], [a, b], [a], [b], set(), data, state, {}, set())
+            ranked, state, retry, _ = quality.rank([a], [a, b], [a], [b], set(), data, state, {})
             self.assertEqual(retry, [b] if i < 2 else [])
             snap = snapshot_content(ranked, quality=state, retry=retry)
             loaded = {}
@@ -173,7 +184,7 @@ class QualityTests(unittest.TestCase):
             self.assertEqual(loaded["retry"], retry)
             if i == 0:
                 _, recovered, pending, stats = quality.rank([a,b], [a,b], [a,b], [], set(), data,
-                                                            loaded["quality"], {}, set())
+                                                            loaded["quality"], {})
                 self.assertEqual(recovered["nodes"][ident(b)]["history"], [1, 0, 1])
                 self.assertEqual((pending, stats["历史重试恢复"]), ([], 1))
 

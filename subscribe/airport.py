@@ -807,14 +807,12 @@ class AirPort:
                 text = base64.b64encode(text.encode(encoding="UTF8")).decode(encoding="UTF8")
 
             generate_conf = os.path.join(PATH, "subconverter", "generate.ini")
-            relay_filter = (subconverter.relay_filter() if not ignore and
-                            os.getenv("AGGREGATOR_CN_RELAYS") == "1" else "")
             try:
                 with open(v2ray_file, "w", encoding="utf8") as f:
                     f.write(text)
                 if not subconverter.generate_conf(
                     generate_conf, artifact, f"{artifact}.txt", f"{artifact}.yaml", "clash",
-                    True, True, ignore, discovery_exclude=relay_filter,
+                    True, True, ignore,
                 ):
                     logger.error("cannot generate subconverter config file")
                     return []
@@ -833,10 +831,6 @@ class AirPort:
                         pass
                     except OSError as exc:
                         logger.warning("清理转换文件失败（%s）", type(exc).__name__)
-            if relay_filter:
-                for node in nodes:
-                    if isinstance(node, dict) and "回国" in str(node.get("name", "")):
-                        node["_relay_only"] = True
         else:
             nodes = load_nodes(text)
 

@@ -75,8 +75,8 @@ def label_verified_nodes(proxies, num_threads=24, chunk_size=32):
     return output, {"checked": len(proxies), "kept": len(output), "unknown": len(proxies) - len(output)}
 
 
-def label_groups(grouped, existing=()):
-    """Append confirmed countries without changing any previously assigned label."""
+def label_groups(grouped):
+    """Assign unique country labels to the combined direct and recovery results."""
     from location import ISO_TO_CHINESE
     from extensions.node_dns import KEY, metadata
 
@@ -85,8 +85,7 @@ def label_groups(grouped, existing=()):
     for code in ordered_countries:
         name = ISO_TO_CHINESE[code]
         prefix = f"{_flag(code)} {name} "
-        start = 1 + sum(n["name"].startswith(prefix) for n in existing)
-        for index, node in enumerate(sorted(grouped[code], key=_fingerprint), start):
+        for index, node in enumerate(sorted(grouped[code], key=_fingerprint), 1):
             clean = {key: value for key, value in node.items() if key not in META and not str(key).startswith("_")}
             if dns_hint := metadata(node):
                 clean[KEY] = dns_hint
