@@ -84,6 +84,27 @@ class FeedTests(unittest.TestCase):
         self.assertTrue(all(n["_relay_only"] for n in first))
         self.assertNotIn("8.8.", str(stats))
 
+    def test_refill_excludes_previous_endpoints_before_sampling_unchanged_files(self):
+        rows = {("http", f"8.8.4.{i}", 80) for i in range(1, 130)}
+        rows.add(("http", OTHER["server"], OTHER["port"]))
+        rows.add(("socks5", HOP["server"], HOP["port"]))
+        rows.add(("socks5", HOP["server"], 1081))
+        with patch.object(feeds, "_read", return_value=rows), patch.object(feeds.time, "time", return_value=0):
+            refill = feeds.make_refill([dict(HOP, port="1080"), OTHER], 48)
+            draws = [refill() for _ in range(4)]
+        self.assertEqual(list(map(len, draws)), [48, 48, 34, 0])
+        actual = [(n["type"], n["server"], n["port"]) for draw in draws for n in draw]
+        self.assertEqual(len(set(actual)), 130)
+        self.assertNotIn(("http", OTHER["server"], OTHER["port"]), actual)
+        self.assertNotIn(("socks5", HOP["server"], HOP["port"]), actual)
+        self.assertIn(("socks5", HOP["server"], 1081), actual)
+        self.assertTrue(all(n["_relay_only"] for draw in draws for n in draw))
+
+    def test_refill_reports_unavailable_feeds_separately(self):
+        with patch.object(feeds, "_read", return_value=set()):
+            with self.assertRaises(ValueError):
+                feeds.make_refill([])()
+
 
 class RelayBoundaryTests(unittest.TestCase):
     def test_relay_cannot_be_target_snapshot_or_provider(self):
@@ -139,3 +160,5 @@ class RelayBoundaryTests(unittest.TestCase):
         with patch.object(cn, "_confirm", return_value=EGRESS), patch.object(cn, "_target", return_value=EGRESS):
             for entry in ((HOP, None), (OTHER, cn.Relay(HOP, EGRESS, 1))):
                 self.assertEqual(cn._batch([entry], time.monotonic() + 15)[0][0], EGRESS)
+            mixed = [(dict(HOP, port=1081), None), (OTHER, cn.Relay(HOP, EGRESS, 1))]
+            self.assertEqual([e for e, _ in cn._batch(mixed, time.monotonic() + 15)], [EGRESS, EGRESS])

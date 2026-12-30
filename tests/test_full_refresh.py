@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -130,6 +130,7 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.calls = []
         self.cn_fetch = self.enterContext(patch.object(full.mainland_sources, "_download", return_value=""))
         self.public_fetch = self.enterContext(patch.object(full.community, "download_public", return_value=""))
+        self.refills = self.enterContext(patch.object(full.mainland_sources, "make_refill", return_value=None))
         self.discover_real = mainland.discover
         self.cn_discover = self.enterContext(patch("extensions.mainland.discover", return_value=[]))
 
@@ -337,11 +338,12 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
 
         def simulate(batch, deadline):
-            return [(target if item["server"] == "z.example" else None, 1) for item, via in batch]
+            return [(relay.exit if not via else target if item["server"] == "z.example" else None, 1)
+                    for item, via in batch]
 
         with patch.object(mainland, "_batch", side_effect=simulate) as test:
             self.exercise()
-        self.assertEqual(sum(len(c.args[0]) for c in test.call_args_list), 3)
+        self.assertEqual(sum(bool(r) for c in test.call_args_list for _, r in c.args[0]), 3)
         self.assertEqual(self.checked, {"x.example", "y.example"})
         self.assertCountEqual([n["server"] for n in self.cn_discover.call_args.args[0]],
                               ["x.example", "y.example", "z.example"])
@@ -372,13 +374,13 @@ class ProcessIntegrationTests(unittest.TestCase):
         via = mainland.Relay(node("hop.example"), mainland.Exit("8.8.8.8", "CN"), 1)
         self.cn_discover.return_value = [via]
         def run(batch, deadline):
-            return [(mainland.Exit("1.1.1.1", "JP") if n["server"] != "y.example" else None, 1)
+            return [(via.exit if not r else mainland.Exit("1.1.1.1", "JP") if n["server"] != "y.example" else None, 1)
                     for n, r in batch]
         with patch.object(output, "MINIMUMS", {"总数": 2, "日本节点": 2}), \
              patch.object(mainland, "_batch", side_effect=run) as checker, \
              patch("pipeline.check_alive_proxies") as direct:
             self.exercise()
-        self.assertEqual(sum(len(c.args[0]) for c in checker.call_args_list), 3)
+        self.assertEqual(sum(bool(r) for c in checker.call_args_list for _, r in c.args[0]), 3)
         direct.assert_not_called()
         self.after_conversion.assert_not_called()
         self.locate.assert_not_called()
@@ -391,7 +393,7 @@ class ProcessIntegrationTests(unittest.TestCase):
         via = mainland.Relay(node("hop.example"), mainland.Exit("8.8.8.8", "CN"), 1)
         self.cn_discover.return_value = [via]
         def run(batch, deadline):
-            return [(mainland.Exit("1.1.1.1", "JP") if n["server"] != "x.example" else None, 1)
+            return [(via.exit if not r else mainland.Exit("1.1.1.1", "JP") if n["server"] != "x.example" else None, 1)
                     for n, r in batch]
         converted = self.fake_converter
         observed = []
@@ -417,7 +419,7 @@ class ProcessIntegrationTests(unittest.TestCase):
     def test_complete_mainland_failure_runs_full_github_checks(self):
         via = mainland.Relay(node("hop.example"), mainland.Exit("8.8.8.8", "CN"), 1)
         self.cn_discover.return_value = [via]
-        with patch.object(mainland, "_batch", side_effect=lambda entries, _: [(None, 1)] * len(entries)):
+        with patch.object(mainland, "_batch", side_effect=lambda entries, _: [(None if r else via.exit, 1) for n, r in entries]):
             self.exercise(recover={"z.example"})
         self.assertEqual(self.checked, {"x.example", "y.example", "z.example"})
         saved = json.loads(dict(self.calls)["clash"]["verified-nodes.json"]["content"])
@@ -480,6 +482,39 @@ class ProcessIntegrationTests(unittest.TestCase):
         self.assertEqual(report.count("其中专用源收录=3"), 2)
         for value in ("8.8.4.4", "223.5.5.5", "private-label", "dialer-proxy",
                       "_relay_only", "cn-hop-", "回国复测 0", "proxies/countries/CN"):
+            self.assertNotIn(value, str(groups) + report)
+
+    def test_late_refill_reaches_both_clients_but_relays_never_leave_memory(self):
+        summary = self.tmp / "summary.md"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+        hop = {"type": "socks5", "name": "private-hop", "server": "8.8.4.4", "port": 1080, "_relay_only": True}
+        self.refills.return_value = lambda: [hop]
+        seen = []
+
+        def simulate(entries, deadline):
+            seen.extend((n["server"], via.node["server"] if via else None) for n, via in entries)
+            return [(mainland.Exit("1.1.1.1", "JP") if via else mainland.Exit("223.5.5.5", "CN"), 1)
+                    for n, via in entries]
+
+        clock = Mock(now=time.monotonic())
+        clock.monotonic.side_effect = lambda: clock.now
+        clock.sleep.side_effect = lambda dt: setattr(clock, "now", clock.now + dt)
+        screen = mainland.screen
+        with patch.object(mainland, "_batch", side_effect=simulate), \
+             patch.object(mainland, "screen", side_effect=lambda *a, **kw: screen(*a, clock=clock, **kw)):
+            self.exercise()
+        clock.sleep.assert_called_once_with(300)
+        self.assertEqual(self.refills.call_args.args[1], 48)
+        self.assertEqual(seen[0], ("8.8.4.4", None))
+        self.assertCountEqual(seen[1:], [(host + ".example", "8.8.4.4") for host in "xyz"])
+        self.assertFalse(self.checked)
+        groups = dict(self.calls)
+        self.assertIn("x.example", groups["clash"]["clash.yaml"]["content"])
+        self.assertIn("x.example", groups["surge"]["surge-proxy.conf"]["content"])
+        report = summary.read_text()
+        self.assertIn("|补入新入口|1|", report)
+        self.assertIn("|实际首测节点|3|", report)
+        for value in ("8.8.4.4", "223.5.5.5", "private-hop", "_relay_only", "cn-hop-", "dialer-proxy"):
             self.assertNotIn(value, str(groups) + report)
 
     def test_return_source_failure_preserves_regular_recovery_and_publication(self):

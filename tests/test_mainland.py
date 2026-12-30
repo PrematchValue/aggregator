@@ -62,6 +62,17 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIsNone(cn._lookup(1234, context, cn.SERVICES[0]))
             self.assertEqual(conn.close.call_count, 5)
 
+    def test_rate_limit_can_use_another_service_or_report_unknown(self):
+        with patch.object(cn.http.client, "HTTPSConnection") as factory:
+            resp = factory.return_value.getresponse.return_value.__enter__.return_value
+            for status in (403, 429, 503):
+                resp.status = status
+                self.assertIs(cn._lookup(1234, None, cn.SERVICES[0]), cn.UNKNOWN)
+        with patch.object(cn, "_lookup", side_effect=[cn.UNKNOWN, CN, CN]):
+            self.assertEqual(cn._confirm(0, None, INF), CN)
+        with patch.object(cn, "_lookup", side_effect=[CN, cn.UNKNOWN, None]):
+            self.assertIs(cn._confirm(0, None, INF), cn.UNKNOWN)
+
     def test_two_services_stable_ip_and_no_region_guess(self):
         for code in ("HK", "MO", "TW", "JP", ""):
             with patch.object(cn, "_lookup", return_value=cn.Exit(CN.ip, code)):
@@ -116,6 +127,18 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotIn("dialer-proxy", normalize_nodes([node(1, **{"dialer-proxy": "rogue"})], Counter())[0])
 
 
+class Clock:
+    now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        if seconds <= 0:
+            raise AssertionError("busy wait")
+        self.now += seconds
+
+
 class RecoveryTests(unittest.TestCase):
     def test_surge_keeps_only_verified_endpoint_for_a_recovered_name(self):
         extra = node(1, type="trojan")
@@ -155,10 +178,14 @@ class RecoveryTests(unittest.TestCase):
     def test_first_pass_wins_including_last_of_many_entrances(self):
         hops = [relay(i) for i in range(1, 16)]
         for at in (1, 2, 3, 4, 9, 15):
-            with patch.object(cn, "_batch", side_effect=[[(None, 1)]] * (at - 1) + [[(JP, 1)]]) as batch:
-                passed = cn._recover([node(1)], hops, Counter(), INF)
-            self.assertEqual(len(passed), 1)
-            used = [c.args[0][0][1] for c in batch.call_args_list]
+            used = []
+            def check(entries, deadline):
+                self.assertEqual(len(entries), 1)
+                used.append(entries[0][1])
+                return [(JP if len(used) == at else None, 1)]
+            with patch.object(cn, "discover", return_value=hops), patch.object(cn, "_batch", side_effect=check):
+                result = cn.screen([], [node(1)], INF)
+            self.assertEqual(len(result.routes), 1)
             self.assertEqual(len(set(used)), at)
             self.assertEqual(len(used), at)
             self.assertEqual(len({r.exit.carrier for r in used}), min(at, 3))
@@ -166,67 +193,237 @@ class RecoveryTests(unittest.TestCase):
     def test_every_failed_target_tries_all_entrances_once_even_with_shared_exit(self):
         hops = [cn.Relay(node(2000+i), CN, 1) for i in range(5)] + [relay(i) for i in range(6, 25)]
         inputs = [node(i) for i in range(9)]
-        seen = defaultdict(list)
+        seen, order = defaultdict(list), []
         sizes = []
         def check(entries, deadline):
-            sizes.append(Counter(hop.exit.ip for n, hop in entries))
+            sizes.append(Counter(hop.exit.ip for n, hop in entries if hop))
+            results = []
             for n, hop in entries:
-                seen[n["name"]].append(hop)
-            return [(None, 1)] * len(entries)
+                if hop:
+                    order.append(n["name"])
+                    seen[n["name"]].append(hop.node)
+                    results.append((None, 1))
+                else:
+                    results.append((next(r.exit for r in hops if r.node == n), 1))
+            return results
         with patch.object(cn, "discover", return_value=hops), patch.object(cn, "_batch", side_effect=check):
             result = cn.screen([], inputs, INF)
         self.assertEqual(len(result.exhausted), len(inputs))
         self.assertEqual(result.stats["链路尝试"], len(hops)*len(inputs))
+        self.assertEqual(result.stats["实际首测节点"], len(inputs))
         self.assertEqual(result.stats["未测完"], 0)
+        self.assertEqual(order[:len(inputs)], [n["name"] for n in inputs])
         for n in inputs:
-            self.assertCountEqual(seen[n["name"]], hops)
-        self.assertTrue(all(max(size.values()) <= cn.PER_EXIT for size in sizes))
+            self.assertCountEqual(seen[n["name"]], [r.node for r in hops])
+        self.assertTrue(all(max(size.values(), default=0) <= cn.PER_EXIT for size in sizes))
 
-    def test_entrance_health_retry_and_removal(self):
-        hops = [relay(i) for i in range(1, 4)]
-        attempts, stats = defaultdict(list), Counter()
-        calls = []
+    def test_outage_after_492_resumes_at_493_then_retries_only_misses(self):
+        first, second = relay(1, _relay_only=True), relay(2, _relay_only=True)
+        nodes = [node(f"target{i}") for i in range(1, 1961)]
+        clock, paths, draws = Clock(), [], []
+        def supply():
+            draws.append(clock.now)
+            return [dict(first.node, name="renamed"), second.node, dict(second.node, name="duplicate")]
         def check(entries, deadline):
-            if entries[0][1] is None:
-                calls.append(len(entries))
-                return [(None if n == hops[0].node or len(calls)==1 else
-                         next(h.exit for h in hops if h.node == n), 1) for n, _ in entries]
-            for n, h in entries:
-                attempts[n["name"]].append(h)
-            return [(None if h in hops[:2] and not calls else JP, 1) for _, h in entries]
-        with patch.object(cn, "_batch", side_effect=check), patch.object(cn, "HEALTH_FAILURES", 2):
-            passed = cn._recover([node(i) for i in range(40)], hops, stats, INF)
-        self.assertEqual(calls, [2, 2])
-        self.assertEqual(stats["二次确认恢复"], 1)
-        self.assertEqual(stats["失效退出"], 1)
-        self.assertEqual(len(passed), 40)
-        self.assertTrue(all(len(set(r)) == len(r) for r in attempts.values()))
-
-    def test_pool_outage_replenishes_without_repeating_winners(self):
-        first, backup = relay(1, _relay_only=True), relay(2, _relay_only=True)
-        nodes = [node(i) for i in range(4)]
-        seen = []
-        def test(entries, deadline):
-            if entries[0][1] is None:
-                return [(None, 1)]
-            seen.extend((n["name"], hop) for n, hop in entries)
-            return [(JP if hop is backup or n == nodes[0] else None, 1) for n, hop in entries]
-        with patch.object(cn, "discover", side_effect=[[first], [backup]]) as lookup, \
-             patch.object(cn, "HEALTH_FAILURES", 1), patch.object(cn, "_batch", side_effect=test):
-            result = cn.screen([first.node, backup.node], nodes, INF)
-        self.assertEqual(lookup.call_args.args[0], [backup.node])
-        self.assertEqual(len(result.routes), 4)
-        self.assertEqual(len(seen), len(set(seen)))
-        self.assertNotIn((nodes[0]["name"], backup), seen)
-        self.assertEqual(result.stats["实际首测节点"], 4)
-        self.assertEqual(result.stats["未测完"], 0)
+            results = []
+            for n, via in entries:
+                if via:
+                    paths.append((n["name"], via.node["name"]))
+                    info = JP if len(paths) <= 22 or via.node == second.node else None
+                elif n == first.node:
+                    info = first.exit if len(paths) < 492 else None
+                else:
+                    info = second.exit
+                results.append((info, 1))
+            return results
+        with patch.object(cn, "discover", return_value=[first]), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([first.node], nodes, 3600, refill=supply, clock=clock)
+        self.assertEqual(draws, [300])
+        self.assertEqual(paths[492], (nodes[492]["name"], second.node["name"]))
+        self.assertEqual([name for name, _ in paths[:1960]], [n["name"] for n in nodes])
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(len(paths), 1960 + 470)
+        self.assertEqual(result.stats["实际首测节点"], 1960)
+        self.assertEqual(result.stats["换入口后通过"], 470)
         self.assertEqual(result.stats["补入新入口"], 1)
+        self.assertEqual(result.stats["失效退出"], 1)
+        self.assertEqual(len(result.routes), 1960)
+        self.assertEqual(result.stats["未测完"], 0)
         self.assertFalse(result.exhausted)
 
-    def test_expiry_and_local_batch_error_never_erase_passed_or_charge_incomplete(self):
-        with patch.object(cn, "_batch") as batch:
-            self.assertEqual(cn._recover([node(1)], [relay(1)], Counter(), 0), [])
+    def test_healthy_pool_keeps_drawing_and_new_hop_rescues_old_misses(self):
+        first, second = relay(1), relay(2, _relay_only=True)
+        clock, draws, paths = Clock(), [], []
+        def supply():
+            draws.append(clock.now)
+            return [second.node] if len(draws) == 2 else []
+        def check(entries, deadline):
+            results = []
+            for n, via in entries:
+                if via:
+                    paths.append((n["name"], via.node["name"]))
+                    info = JP if via.node == second.node or n == node(0) else None
+                else:
+                    info = first.exit if n == first.node else second.exit
+                results.append((info, 1))
+            return results
+        with patch.object(cn, "discover", return_value=[first]), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([], [node(0), node(1), node(2)], 1800, refill=supply, clock=clock)
+        self.assertEqual(draws, [300, 600])
+        self.assertEqual(len(result.routes), 3)
+        self.assertEqual(result.stats["换入口后通过"], 2)
+        self.assertEqual(len(paths), 5)
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertNotIn((node(0)["name"], second.node["name"]), paths)
+        self.assertEqual(result.stats["进入冷却"], 0)
+
+    def test_cooldown_rechecks_at_one_three_five_minutes_and_keeps_pair_history(self):
+        hop = relay(1)
+        for recover_at in (60, 180, 300, None):
+            clock, audits, paths = Clock(), [], []
+            def check(entries, deadline):
+                if entries[0][1] is None:
+                    audits.append(clock.now)
+                    return [(hop.exit if clock.now == recover_at else None, 1)]
+                paths.extend(n["name"] for n, _ in entries)
+                return [(JP if clock.now else None, 1) for _ in entries]
+            with patch.object(cn, "discover", return_value=[hop]), patch.object(cn, "HEALTH_FAILURES", 2), \
+                 patch.object(cn, "_batch", side_effect=check):
+                result = cn.screen([], [node(i) for i in range(5)], 900, clock=clock)
+            self.assertEqual(audits, [t for t in (0, 60, 180, 300) if t <= (recover_at or 300)])
+            self.assertEqual(len(result.routes), 3 if recover_at else 0)
+            self.assertEqual(result.stats["冷却恢复"], int(bool(recover_at)))
+            self.assertEqual(result.stats["失效退出"], int(not recover_at))
+            self.assertEqual(len(set(paths)), len(paths))
+            self.assertFalse(result.exhausted)
+            self.assertEqual(result.stats["未完成首条路径"], 0 if recover_at else 3)
+
+    def test_initially_empty_checks_three_rounds_and_distinguishes_source_outage(self):
+        for outage in (False, True):
+            clock, draws = Clock(), []
+            def supply():
+                draws.append(clock.now)
+                if outage:
+                    raise OSError("not logged")
+                return []
+            with patch.object(cn, "discover", return_value=[]), patch.object(cn, "_batch") as batch:
+                result = cn.screen([], [node(1)], 1200, refill=supply, clock=clock)
+            self.assertEqual(draws, [300, 600, 900])
+            self.assertEqual(result.stats["本轮无可用入口"], int(not outage))
+            self.assertEqual(result.stats["未能确认可用入口"], int(outage))
+            self.assertEqual(result.stats["未完成首条路径"], 1)
+            self.assertFalse(result.exhausted)
             batch.assert_not_called()
+
+    def test_third_draw_waits_for_last_candidate_and_uses_it_immediately(self):
+        hops = [relay(i, _relay_only=True) for i in range(1, 18)]
+        clock, draws = Clock(), []
+        def supply():
+            draws.append(clock.now)
+            return [r.node for r in hops] if len(draws) == 3 else []
+        def check(entries, deadline):
+            return [(JP if via else CN if n == hops[-1].node else None, 1) for n, via in entries]
+        with patch.object(cn, "discover", return_value=[]), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([], [node(1)], 1800, refill=supply, clock=clock)
+        self.assertEqual(draws, [300, 600, 900])
+        self.assertEqual(result.stats["补充核验"], 17)
+        self.assertEqual(result.stats["补入新入口"], 1)
+        self.assertEqual(result.stats["本轮无可用入口"], 0)
+        self.assertEqual(result.routes[cn.node_identity(node(1))].relay.node, hops[-1].node)
+
+    def test_both_cooling_and_pending_work_survive_last_empty_round(self):
+        hop, clock, audits, draws = relay(1), Clock(), [], []
+        def supply():
+            draws.append(clock.now)
+            return []
+        def check(entries, deadline):
+            if entries[0][1] is None:
+                audits.append(clock.now)
+                return [(hop.exit if len(audits) == 4 else None, 1)]
+            if not audits:
+                clock.now = 10
+                return [(None, 1)] * len(entries)
+            return [(JP, 1)] * len(entries)
+        with patch.object(cn, "discover", return_value=[hop]), patch.object(cn, "HEALTH_FAILURES", 2), \
+             patch.object(cn, "COOLDOWN", (60, 180, 960)), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([], [node(i) for i in range(4)], 1200, refill=supply, clock=clock)
+        self.assertEqual(draws, [300, 600, 900])
+        self.assertEqual(audits, [10, 70, 190, 970])
+        self.assertEqual(result.stats["本轮无可用入口"], 0)
+        self.assertEqual(result.stats["实际首测节点"], 4)
+        self.assertEqual(result.stats["冷却恢复"], 1)
+        self.assertEqual(len(result.routes), 2)
+        self.assertFalse(result.exhausted)
+
+    def test_fresh_verification_shares_a_batch_with_running_first_pass(self):
+        start, extra, clock = relay(1), relay(2, _relay_only=True), Clock()
+        observed, draws, mixed = [], [], []
+        def supply():
+            draws.append(clock.now)
+            return [extra.node]
+        def check(entries, deadline):
+            if any(r is None for _, r in entries) and any(r for _, r in entries):
+                mixed.append(clock.now)
+            results = []
+            for n, via in entries:
+                if via:
+                    observed.append((n["name"], via.node))
+                    results.append((JP, 1))
+                else:
+                    results.append((extra.exit if n == extra.node else start.exit, 1))
+            clock.now += 10
+            return results
+        targets = [node(i) for i in range(80)]
+        with patch.object(cn, "discover", return_value=[start]), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([], targets, 1200, refill=supply, clock=clock)
+        self.assertEqual(draws, [300])
+        self.assertIn(300, mixed)
+        self.assertIn(extra.node, [n for _, n in observed])
+        self.assertEqual([key for key, _ in observed], [t["name"] for t in targets])
+        self.assertEqual(len(result.routes), len(targets))
+
+    def test_no_active_waits_for_pending_standby_then_resets_empty_rounds(self):
+        hop = relay(1, _relay_only=True)
+        clock, draws = Clock(), []
+        def supply():
+            draws.append(clock.now)
+            return []
+        def check(entries, deadline):
+            return [(None if via else hop.exit, 1) for _, via in entries]
+        with patch.object(cn, "discover", return_value=[]), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([hop.node], [node(1)], 1500, refill=supply, clock=clock)
+        self.assertEqual(draws, [300, 600, 900, 1200])
+        self.assertEqual(result.stats["补入新入口"], 1)
+        self.assertEqual(result.stats["链路尝试"], 1)
+        self.assertEqual(result.stats["全部入口均未通"], 1)
+        self.assertEqual(result.stats["本轮无可用入口"], 0)
+
+    def test_health_and_target_infrastructure_errors_are_inconclusive(self):
+        hop, clock = relay(1), Clock()
+        def check(entries, deadline):
+            return [(None if via and n == node(1) else cn.UNKNOWN, 1) for n, via in entries]
+        with patch.object(cn, "discover", return_value=[hop]), patch.object(cn, "_batch", side_effect=check):
+            result = cn.screen([], [node(1), node(2)], 1800, refill=lambda: [], clock=clock)
+        self.assertEqual(result.stats["链路核验异常"], 1)
+        self.assertEqual(result.stats["复检未定"], 1)
+        self.assertEqual(result.stats["失效退出"], 0)
+        self.assertEqual(result.stats["本轮无可用入口"], 0)
+        self.assertEqual(result.stats["未测完"], 2)
+        self.assertFalse(result.exhausted)
+
+    def test_deadline_clamps_idle_wait_and_partial_failures_do_not_count(self):
+        hop, clock = relay(1), Clock()
+        with patch.object(cn, "discover", return_value=[hop]), \
+             patch.object(cn, "_batch", side_effect=[[(JP, 1), (None, 1)], [(None, 1)]]):
+            result = cn.screen([], [node(1), node(2)], 45, refill=lambda: [], clock=clock)
+        self.assertEqual(clock.now, 45)
+        self.assertEqual(len(result.routes), 1)
+        self.assertFalse(result.exhausted)
+        self.assertEqual(result.stats["冷却中入口"], 1)
+        self.assertEqual(result.stats["达到大陆阶段时限"], 1)
+        self.assertFalse(result.stats["本轮无可用入口"])
+
+    def test_local_batch_error_never_erases_passed_or_charges_incomplete(self):
         with patch.object(cn, "_batch", side_effect=[[(JP, 1), (None, 0)], RuntimeError("not logged")]), \
              patch.object(cn, "discover", return_value=[relay(1)]):
             result = cn.screen([], [node(i) for i in range(5)], INF)
@@ -243,7 +440,7 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(live, "_https_204", return_value=True), \
              patch.object(cn, "_lookup", side_effect=[hop.exit, None, None, None, None, JP]):
             self.assertIsNone(cn._target(0, None, INF, hop))
-            self.assertIsNone(cn._target(0, None, INF, hop))
+            self.assertIs(cn._target(0, None, INF, hop), cn.UNKNOWN)
             self.assertEqual(cn._target(0, None, INF, hop), JP)
 
     def test_converted_check_isolated_no_direct_fallback_or_changed_endpoint(self):

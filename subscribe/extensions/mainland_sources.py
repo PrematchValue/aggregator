@@ -7,7 +7,7 @@ import random
 import re
 import time
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 
@@ -89,12 +89,12 @@ def _read(feed):
         return set()
 
 
-def collect(stats):
+def collect(stats, *, exclude=frozenset(), limit=LIMIT):
     """Choose a bounded, rotating sample, distinct IPs first across all feeds."""
     sources = defaultdict(set)
     with ThreadPoolExecutor(max_workers=4) as pool:
         for (project, _, _), keys in zip(FEEDS, pool.map(_read, FEEDS), strict=True):
-            sources[project].update(keys)
+            sources[project].update(keys - exclude)
             stats["有候选的文件"] += bool(keys)
     stats["来源文件"] = len(FEEDS)
     votes = defaultdict(set)
@@ -117,20 +117,39 @@ def collect(stats):
             if key is None or key[1] in chosen:
                 continue
             chosen[key[1]] = key
-            if len(chosen) >= LIMIT:
+            if len(chosen) >= limit:
                 break
-        if len(chosen) >= LIMIT:
+        if len(chosen) >= limit:
             break
     selected = sorted(chosen.values(), key=lambda key: -len(votes[key]))
     # Different ports/protocols on one address can expose different ingress paths.
     # Preserve diversity first and use the remaining budget for corroborated alternatives.
-    if len(selected) < LIMIT:
+    if len(selected) < limit:
         unused = sorted(votes.keys() - set(selected))
         rng.shuffle(unused)
         unused.sort(key=lambda key: -len(votes[key]))
-        selected.extend(unused[:LIMIT - len(selected)])
+        selected.extend(unused[:limit - len(selected)])
     stats["去重地址与协议"] = len(votes)
     stats["多项目共同收录"] = sum(len(votes[key]) > 1 for key in selected)
     stats["本轮专用候选"] = len(selected)
     return [{"type": kind, "server": host, "port": port, "name": f"回国复测 {i}", "_relay_only": True}
             for i, (kind, host, port) in enumerate(selected)]
+
+
+def make_refill(pool, limit=48):
+    """Share one exclusion set across draws, including endpoints already in normal use."""
+    def address(n):
+        return n["type"], n["server"], int(n["port"])
+
+    seen = {address(n) for n in pool if n.get("type") in ("http", "socks5")}
+    size = min(LIMIT, max(1, limit)) if type(limit) is int else 48
+
+    def refill():
+        audit = Counter()
+        fresh = collect(audit, exclude=seen, limit=size)
+        if not audit["有候选的文件"]:
+            raise ValueError("回国列表暂无有效数据")
+        seen.update(map(address, fresh))
+        return fresh
+
+    return refill

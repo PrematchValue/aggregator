@@ -221,7 +221,8 @@ class FullRefresh:
         candidates = clash.filter_proxies(list(candidates))["proxies"]
         candidates.sort(key=lambda n: (self.community.signal(n) is not True,
                                        node_identity(n) in self.community.sources))
-        cn = mainland.screen(self.relay_pool, candidates, self.started + MAINLAND_CUTOFF)
+        refill = mainland_sources.make_refill(self.relay_pool, self.options.get("mainland_refill", 48))
+        cn = mainland.screen(self.relay_pool, candidates, self.started + MAINLAND_CUTOFF, refill=refill)
         self.exhausted = {node_identity(n): n for n in candidates if node_identity(n) in cn.exhausted}
         self.report("大陆跳板首测（任一入口通过即保留）", cn.stats)
         self.previous = [n for n in self.previous if node_identity(n) not in cn.excluded]
